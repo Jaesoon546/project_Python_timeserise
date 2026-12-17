@@ -1,0 +1,10 @@
+__pycache__/
+.ipynb_checkpoints/
+*.pyc
+.env
+.dbenv
+# 원천·전처리 데이터와 개인 실행 결과는 올리지 않음 (공개 저장소)
+*.csv
+!tests/*.csv
+results/*
+!results/.gitkeep
