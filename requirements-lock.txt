@@ -1,0 +1,11 @@
+# 검증에 사용한 정확한 버전 (Docker·CI 재현용). 2026-12-17 기준 전체 테스트 통과.
+pandas==3.0.5
+numpy==2.5.3
+matplotlib==3.11.2
+seaborn==0.13.2
+scipy==1.18.1
+statsmodels==0.15.0
+nbformat==5.11.1
+nbclient==0.11.0
+ipykernel==7.4.0
+pytest==9.1.1

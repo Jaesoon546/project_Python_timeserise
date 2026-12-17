@@ -1,0 +1,29 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: "3.10"     # 서버와 비슷한 구버전 (pandas 2.x)
+            deps: "pandas==2.2.3 numpy==1.26.4 statsmodels==0.14.4 scipy==1.13.1 matplotlib==3.9.2 seaborn==0.13.2 nbformat nbclient ipykernel pytest"
+          - python: "3.13"     # 검증 고정 버전
+            deps: "-r requirements-lock.txt"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install ${{ matrix.deps }}
+      - run: python -m ipykernel install --user --name python3
+      - run: python -m pytest -q

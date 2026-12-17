@@ -1,8 +1,12 @@
+# 분석 실행에 필요한 최소 버전 (공용 서버 커널은 이 범위면 동작)
 pandas>=2.0
 numpy>=1.24
 matplotlib>=3.7
 seaborn>=0.12
 scipy>=1.10
 statsmodels>=0.14
-jupyter
-pytest
+# 노트북 일괄 실행·테스트
+nbformat>=5.9
+nbclient>=0.8
+ipykernel>=6.0
+pytest>=7.0

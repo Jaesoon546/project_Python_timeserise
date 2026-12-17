@@ -99,3 +99,37 @@ def test_standardizer_roundtrip():
     Z = _panel()
     sc = mv.Standardizer(Z.iloc[:200])
     pd.testing.assert_frame_equal(sc.inv(sc.fwd(Z)), Z)
+
+
+# ---------------------------------------------------------------------------
+# 노트북 (10_var_varmax_es.ipynb)
+# ---------------------------------------------------------------------------
+MV_NOTEBOOK = os.path.join(os.path.dirname(__file__), "..", "notebooks", "10_var_varmax_es.ipynb")
+
+
+def test_mv_notebook_has_no_outputs():
+    import nbformat
+    nb = nbformat.read(MV_NOTEBOOK, as_version=4)
+    assert all(not c.get("outputs") for c in nb.cells if c.cell_type == "code")
+
+
+@pytest.mark.slow
+def test_mv_notebook_runs_end_to_end(fake_csv, tmp_path, monkeypatch):
+    """합성 데이터로 다변량 노트북 전체 실행 (주별 VARMA 는 시간 때문에 끔, 약 1~2분)."""
+    import nbformat
+    from nbclient import NotebookClient
+
+    nb = nbformat.read(MV_NOTEBOOK, as_version=4)
+    cell = next(c for c in nb.cells if c.cell_type == "code")
+    assert "RUN_VARMA = True" in cell.source and "LOCAL_CSV = None" in cell.source
+    cell.source = (cell.source.replace("RUN_VARMA = True", "RUN_VARMA = False")
+                   .replace("LOCAL_CSV = None", f"LOCAL_CSV = {os.path.abspath(fake_csv)!r}"))
+    monkeypatch.setenv("NHIS_RESULTS", str(tmp_path))
+    NotebookClient(nb, timeout=1200, kernel_name="python3",
+                   resources={"metadata": {"path": os.path.dirname(MV_NOTEBOOK)}}).execute()
+    out = tmp_path / "multivariate"
+    expected = {"07_stationarity_daily.csv", "08_var_order.csv", "09_granger.csv", "10_johansen.csv",
+                "15_valid_daily.csv", "17_test_daily.csv", "18_test_weekly.csv", "summary.csv"}
+    assert expected <= set(os.listdir(out))
+    summary = pd.read_csv(out / "summary.csv", encoding="utf-8-sig")
+    assert set(summary["질환"]) == {"감기", "눈병", "천식", "피부염"} and (summary["테스트 MASE"] > 0).all()

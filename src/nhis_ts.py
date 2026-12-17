@@ -50,6 +50,45 @@ COVID_PERIOD = ("2020-02-23", "2022-04-17")
 DATE_COL = "날짜"
 
 
+REQUIRED_PACKAGES = {
+    "pandas": "2.0", "numpy": "1.24", "matplotlib": "3.7",
+    "seaborn": "0.12", "scipy": "1.10", "statsmodels": "0.14",
+}
+
+
+def check_environment(strict: bool = True) -> pd.DataFrame:
+    """필수 라이브러리 설치 여부와 최소 버전을 확인한 표를 돌려준다.
+
+    공용 Jupyter 커널은 외부망이 막혀 pip 설치가 안 되므로, 부족하면 팀장에게 설치를 요청한다.
+    strict=True 이면 문제가 있을 때 ImportError 를 낸다.
+    """
+    import importlib
+
+    rows = []
+    for name, minimum in REQUIRED_PACKAGES.items():
+        try:
+            ver = importlib.import_module(name).__version__
+            ok = _version_tuple(ver) >= _version_tuple(minimum)
+        except ImportError:
+            ver, ok = "없음", False
+        rows.append({"패키지": name, "설치 버전": ver, "최소 버전": minimum, "통과": ok})
+    table = pd.DataFrame(rows).set_index("패키지")
+    if strict and not table["통과"].all():
+        bad = table.index[~table["통과"]].tolist()
+        raise ImportError(f"라이브러리 없음 또는 버전 부족: {bad} → 팀장에게 서버 설치 요청")
+    return table
+
+
+def _version_tuple(v: str) -> tuple:
+    out = []
+    import re
+
+    for part in v.split(".")[:3]:
+        m = re.match(r"\d+", part)
+        out.append(int(m.group()) if m else 0)
+    return tuple(out)
+
+
 # ---------------------------------------------------------------------------
 # 2. 로딩과 검증
 # ---------------------------------------------------------------------------
@@ -65,23 +104,43 @@ def validate(df: pd.DataFrame) -> None:
     missing = [c for c in [DATE_COL, *TARGET_COLS, *PHASE_COLS] if c not in df.columns]
     if missing:
         raise ValueError(f"필수 열 없음: {missing}")
-    d = pd.to_datetime(df[DATE_COL])
+    d = _normalize_dates(df[DATE_COL])
+    if d.isna().any():
+        raise ValueError(f"날짜로 바꿀 수 없는 값 {int(d.isna().sum())}개")
     if d.duplicated().any():
-        raise ValueError("날짜 중복")
+        dup = d[d.duplicated()].dt.strftime("%Y-%m-%d").tolist()
+        raise ValueError(f"날짜 중복 {len(dup)}개: {dup[:5]}")
     full = pd.date_range(START, END, freq="D")
-    if len(d) != len(full) or not d.sort_values().reset_index(drop=True).equals(pd.Series(full)):
-        raise ValueError("날짜 누락 또는 범위 오류")
+    got = pd.DatetimeIndex(d)
+    missing, extra = full.difference(got), got.difference(full)
+    if len(missing) or len(extra):
+        raise ValueError(
+            f"날짜 누락 또는 범위 오류: 범위 {got.min().date()} ~ {got.max().date()} ({len(got)}행), "
+            f"누락 {len(missing)}개 {[x.date().isoformat() for x in missing[:5]]}, "
+            f"범위 밖 {len(extra)}개 {[x.date().isoformat() for x in extra[:5]]}")
     if df.isna().any().any():
         raise ValueError("결측치 존재")
     if (df[TARGET_COLS] < 0).any().any():
         raise ValueError("음수 진료건수 존재")
 
 
+def _normalize_dates(values) -> pd.Series:
+    """문자열·date·datetime64[s/ms/us/ns]·타임존 유무와 관계없이 tz 없는 datetime64[ns] 자정으로 통일.
+
+    pandas 2 이상에서 MySQL 조회 결과가 datetime64[s] 로 오면 date_range(ns) 와 dtype 이 달라
+    Series.equals 가 False 가 되는 문제가 있어 비교 전에 반드시 이 함수를 거친다.
+    """
+    d = pd.to_datetime(pd.Series(values).reset_index(drop=True), errors="coerce")
+    if getattr(d.dt, "tz", None) is not None:
+        d = d.dt.tz_localize(None)
+    return d.astype("datetime64[ns]").dt.normalize()
+
+
 def prepare(df: pd.DataFrame) -> pd.DataFrame:
     """검증 후 날짜 인덱스(일 단위 freq)로 바꾼 복사본을 돌려준다."""
     validate(df)
     out = df.copy()
-    out[DATE_COL] = pd.to_datetime(out[DATE_COL])
+    out[DATE_COL] = _normalize_dates(out[DATE_COL]).values
     out = out.set_index(DATE_COL).sort_index().asfreq("D")
     return out
 
@@ -159,6 +218,8 @@ def metrics(y_true: pd.Series, y_pred: pd.Series, y_train: pd.Series, m: int = S
         raise ValueError("실제값과 예측값의 날짜가 겹치지 않음")
     err = (y_true - y_pred).astype(float)
     scale = np.mean(np.abs(y_train.values[m:] - y_train.values[:-m]).astype(float))
+    if not np.isfinite(scale) or scale == 0:
+        raise ValueError("MASE 분모가 0 이거나 계산 불가 (학습 구간이 너무 짧거나 값이 일정함)")
     return {
         "MAE": float(np.mean(np.abs(err))),
         "RMSE": float(np.sqrt(np.mean(err ** 2))),
@@ -283,6 +344,13 @@ def rolling_forecast(res, z_eval: pd.Series, exog_eval: pd.DataFrame | None = No
 def compare_candidates(z_train, z_valid, y_train, y_valid, candidates, X_train=None, X_valid=None,
                        use_log=True) -> tuple[pd.DataFrame, dict]:
     """후보 모형을 학습 구간에 적합하고 검증 구간 7일 롤링 예측 지표로 비교."""
+    if not candidates:
+        raise ValueError("후보 모형 목록이 비어 있음")
+    names = [c.name for c in candidates]
+    if len(set(names)) != len(names):
+        raise ValueError("후보 모형 이름이 중복됨")
+    if any(c.use_exog for c in candidates) and (X_train is None or X_valid is None):
+        raise ValueError("use_exog=True 후보가 있는데 X_train/X_valid 가 없음")
     rows, fitted = [], {}
     for c in candidates:
         try:
