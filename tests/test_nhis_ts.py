@@ -200,3 +200,74 @@ def test_validate_message_names_missing_date(fake_df):
     df.loc[10, nt.DATE_COL] = pd.Timestamp("2030-01-01")
     with pytest.raises(ValueError, match="2014-01-11"):
         nt.validate(df)
+
+
+# --- 참고논문 기반 보강: 예측 기간별 지표, 음이항 회귀, 푸리에 K 선택 ---
+def test_rolling_forecast_paths_matches_rolling(small_fit):
+    res, ok, zva, Xva = small_fit
+    paths = nt.rolling_forecast_paths(res, zva.iloc[:30], Xva.iloc[:30])
+    assert set(paths["h"]) == set(range(1, 8))
+    assert (paths["h"] == 1).sum() == len(range(0, 30, nt.STEP))
+    assert paths.index.max() <= zva.index[29]          # 평가 구간 밖 예측 없음
+    point = nt.rolling_forecast(res, zva.iloc[:30], Xva.iloc[:30])
+    np.testing.assert_allclose(paths["pred"].values, point.values)   # step == horizon 이면 동일
+    with pytest.raises(ValueError):
+        nt.rolling_forecast_paths(res, zva.iloc[:30], None)
+
+
+def test_metrics_by_horizon(small_fit, fake_df):
+    res, ok, zva, Xva = small_fit
+    df = nt.prepare(fake_df)
+    y = df[nt.TARGET_COLS[0]]
+    ytr, yva, _ = nt.split(y)
+    paths = nt.rolling_forecast_paths(res, zva.iloc[:56], Xva.iloc[:56])
+    tab = nt.metrics_by_horizon(yva, paths, ytr, use_log=True)
+    assert list(tab.index) == [f"h={h}" for h in range(1, 8)] and tab["n"].sum() == 56
+    b = nt.metrics_by_horizon(yva, paths, ytr, use_log=True, buckets={"1~3": (1, 3), "4~7": (4, 7)})
+    assert list(b["n"]) == [24, 32]
+    with pytest.raises(ValueError):
+        nt.metrics_by_horizon(yva, paths, ytr, use_log=True, buckets={"x": (8, 9)})
+    with pytest.raises(ValueError):
+        nt.metrics_by_horizon(yva, paths.drop(columns="h"), ytr)
+
+
+def test_negbin_fits_and_beats_baseline(fake_df):
+    df = nt.prepare(fake_df)
+    y = df[nt.TARGET_COLS[2]]
+    X = nt.make_exog(df)
+    (ytr, yva, _), (Xtr, Xva, _) = nt.split(y), nt.split(X)
+    res, ok = nt.fit_negbin(ytr, Xtr)
+    assert ok and res.nhis_alpha > 0
+    assert {"dow_mon"}.isdisjoint(res.model.exog_names) and "dow_sun" in res.model.exog_names
+    pred = nt.predict_negbin(res, yva.index, Xva, y)
+    assert pred.index.equals(yva.index) and (pred > 0).all()
+    base = nt.seasonal_naive(y, yva.index)
+    assert nt.metrics(yva, pred, ytr)["MASE"] < nt.metrics(yva, base, ytr)["MASE"]
+
+
+def test_negbin_rejects_bad_input(fake_df):
+    df = nt.prepare(fake_df)
+    y = df[nt.TARGET_COLS[0]].iloc[:400]
+    with pytest.raises(ValueError):
+        nt.fit_negbin(y, lags=(1, 7))                  # 지연 < 예측 기간 → 누수
+    with pytest.raises(ValueError):
+        nt.fit_negbin(-y)
+    res, _ = nt.fit_negbin(y, lags=(7,))
+    with pytest.raises(ValueError):
+        nt.predict_negbin(res, y.index[-10:])           # 지연값용 y_hist 없음
+    leak = pd.DataFrame({"x_phase_eda": 1.0}, index=y.index)
+    with pytest.raises(AssertionError):
+        nt.fit_negbin(y, leak, lags=())
+
+
+def test_select_fourier_k(fake_df):
+    df = nt.prepare(fake_df)
+    y = df[nt.TARGET_COLS[1]]
+    z = nt.to_model_scale(y, True)
+    (ytr, yva, _), (ztr, zva, _) = nt.split(y), nt.split(z)
+    cand = nt.Candidate("SX", (1, 0, 0), (0, 1, 1, 7), use_exog=True)
+    tab = nt.select_fourier_k(df, ztr.iloc[-400:], zva.iloc[:28], ytr.iloc[-400:], yva.iloc[:28],
+                              cand, ks=(1, 2))
+    assert sorted(tab["K"]) == [1, 2] and tab["MASE"].is_monotonic_increasing
+    with pytest.raises(ValueError):
+        nt.select_fourier_k(df, ztr, zva, ytr, yva, nt.Candidate("S", (1, 0, 0)))
