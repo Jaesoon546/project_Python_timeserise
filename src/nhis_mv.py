@@ -1,0 +1,342 @@
+"""5차 팀프로젝트 다변량·지수평활 모듈 (VAR, VARMA, VARMAX, SES, HWES).
+
+공통 모듈 `nhis_ts` 의 분할(SPLIT), 지표(metrics), 외생변수(make_exog) 를 그대로 쓰고,
+네 질환을 한꺼번에 다루는 다변량 모형과 지수평활 모형에 필요한 함수만 더한다.
+
+- 일별: VAR / VARX(=외생변수 포함 VAR, OLS), SES, HWES → 팀 공통 7일 롤링 예측, 일별 MASE
+- 주별: VARMA / VARMAX (상태공간 MLE). 일별 4변량 VARMA 는 상태 차원이 커서 느리고
+        식별 문제가 심해 월~일 주 합계로 집계해 적합한다. 일별 모형도 같은 주 단위로 합산해 비교한다.
+
+주의: *_phase_eda 열은 EDA 전용이다. 이 모듈의 외생변수 함수는 이 열을 쓰지 않는다.
+"""
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+import pandas as pd
+
+import nhis_ts as nt
+
+WEEK_RULE = "W-SUN"          # 월요일~일요일 한 주, 날짜 라벨은 일요일
+DIFF_KINDS = ("level", "d1", "D7")
+
+
+# ---------------------------------------------------------------------------
+# 1. 외생변수와 주별 집계
+# ---------------------------------------------------------------------------
+def make_daily_exog(df_ts: pd.DataFrame, use_covid: bool = True, fourier_k: int = nt.FOURIER_K,
+                    dow: bool = True) -> pd.DataFrame:
+    """VARX 용 일별 외생변수: 공통 make_exog + 요일 더미(월요일 기준, 6개).
+
+    VAR 은 계절 차분 항이 없으므로 요일 효과를 더미로 넣는다.
+    """
+    X = nt.make_exog(df_ts, use_covid=use_covid, fourier_k=fourier_k)
+    if dow:
+        d = pd.get_dummies(df_ts["day_of_week"], prefix="dow", drop_first=True).astype(float)
+        X = X.join(d)
+    return X
+
+
+def full_weeks(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """7일이 모두 있는 주(월~일)의 일요일 날짜."""
+    cnt = pd.Series(1, index=index).resample(WEEK_RULE).size()
+    return cnt.index[cnt == 7]
+
+
+def to_weekly(obj, how: str = "sum"):
+    """일별 Series/DataFrame 을 월~일 주 단위로 집계. 7일이 안 되는 앞뒤 주는 버린다."""
+    weeks = full_weeks(obj.index)
+    out = getattr(obj.resample(WEEK_RULE), how)()
+    return out.loc[weeks]
+
+
+def make_weekly_exog(df_ts: pd.DataFrame, use_covid: bool = True, fourier_k: int = 2) -> pd.DataFrame:
+    """VARMAX 용 주별 외생변수 (모두 미리 알 수 있는 달력 정보).
+
+    - hol_weekday : 그 주의 평일 공휴일 수 (설·추석 연휴 주는 2~3)
+    - covid       : 그 주에서 방역기간이 차지하는 비율
+    - sin/cos     : 연간 푸리에 (주 중앙 목요일 기준)
+    """
+    X = nt.make_exog(df_ts, use_covid=use_covid, fourier_k=0)
+    W = pd.DataFrame({"hol_weekday": to_weekly(X["hol_weekday"], "sum")})
+    if use_covid:
+        W["covid"] = to_weekly(X["covid"], "mean")
+    t = ((W.index - pd.Timedelta(days=3)) - pd.Timestamp(nt.START)).days.values
+    for k in range(1, fourier_k + 1):
+        W[f"sin{k}"] = np.sin(2 * np.pi * k * t / nt.YEAR)
+        W[f"cos{k}"] = np.cos(2 * np.pi * k * t / nt.YEAR)
+    return W.astype(float)
+
+
+def week_mask(weekly_index: pd.DatetimeIndex, start: str, end: str) -> np.ndarray:
+    """주(월~일) 7일이 모두 [start, end] 안에 있는 주만 True."""
+    monday = weekly_index - pd.Timedelta(days=6)
+    return np.asarray((monday >= pd.Timestamp(start)) & (weekly_index <= pd.Timestamp(end)))
+
+
+def split_weekly(obj):
+    """주별 자료를 (학습, 검증, 테스트) 로 나눈다. 7일이 모두 한 구간 안에 있는 주만 쓴다.
+
+    구간 경계에 걸친 주(예: 2022-08-29~09-04)는 어느 구간의 학습·평가에도 넣지 않는다.
+    → 학습에 검증·테스트 날짜가 섞이지 않고, 일별 모형과 같은 날짜로 평가할 수 있다.
+    (롤링 예측 경로에서는 이미 관측된 과거로서 상태 갱신에만 쓰인다.)
+    """
+    parts = tuple(obj.loc[week_mask(obj.index, a, b)] for a, b in nt.SPLIT.values())
+    if any(len(p) == 0 for p in parts):
+        raise ValueError("주별 분할 구간이 비어 있음")
+    return parts
+
+
+def week_aligned_index(day_index: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """구간 안에서 월~일 7일이 모두 들어 있는 날짜만 남긴다 (주별 합산 비교용)."""
+    sundays = day_index + pd.to_timedelta(6 - day_index.dayofweek, unit="D")
+    return day_index[sundays.isin(full_weeks(day_index))]
+
+
+# ---------------------------------------------------------------------------
+# 2. 차분과 역변환
+# ---------------------------------------------------------------------------
+def transform(Z: pd.DataFrame, kind: str) -> pd.DataFrame:
+    """level(그대로), d1(1차 차분), D7(계절 차분 7일)."""
+    if kind == "level":
+        return Z.copy()
+    if kind == "d1":
+        return Z.diff()
+    if kind == "D7":
+        return Z.diff(7)
+    raise ValueError(f"kind 는 {DIFF_KINDS} 중 하나: {kind!r}")
+
+
+def _invert(path_w: np.ndarray, hist_z: np.ndarray, kind: str) -> np.ndarray:
+    """차분 척도 예측 경로(h×k)를 원 척도(h×k)로 되돌린다. hist_z 는 원점까지의 실제값."""
+    if kind == "level":
+        return path_w
+    buf = list(hist_z[-7:]) if kind == "D7" else [hist_z[-1]]
+    out = []
+    for w in path_w:
+        z = (buf[-7] if kind == "D7" else buf[-1]) + w
+        buf.append(z)
+        out.append(z)
+    return np.asarray(out)
+
+
+# ---------------------------------------------------------------------------
+# 3. VAR / VARX 롤링 예측 (파라미터 고정)
+# ---------------------------------------------------------------------------
+def fit_var(W_train: pd.DataFrame, p: int, X_train: pd.DataFrame | None = None, trend: str = "c"):
+    """VAR(p) OLS 적합. 차분 결과의 앞쪽 결측은 버린다."""
+    from statsmodels.tsa.api import VAR
+
+    W_train = W_train.dropna()
+    X = X_train.loc[W_train.index] if X_train is not None else None
+    return VAR(W_train, exog=X).fit(p, trend=trend)
+
+
+def var_rolling_forecast(res, Z_full: pd.DataFrame, eval_index: pd.DatetimeIndex, kind: str = "level",
+                         X_full: pd.DataFrame | None = None, horizon: int = nt.HORIZON,
+                         step: int = nt.STEP, alpha: float | None = None):
+    """학습 파라미터를 고정한 VAR 로 eval_index 구간을 h일 앞 롤링 예측한다.
+
+    원점 t 마다 t 까지의 '실제' 값만 써서 다음 horizon 일을 예측하고 step 일 이동한다.
+    반환: {"pred": DataFrame, "lower": ..., "upper": ...} (모델 척도, 예: log1p)
+    구간은 level 과 D7(horizon<=7) 에서만 정확히 계산된다. d1 은 NaN.
+    시간 복잡도: 원점 R=n/step 개 × O(h·p·k²) → O(n·p·k²/step·h)
+    """
+    pos = Z_full.index.get_indexer(eval_index)
+    if (pos < 0).any() or not (np.diff(pos) == 1).all():
+        raise ValueError("eval_index 는 Z_full 안의 연속 날짜여야 합니다")
+    W_full = transform(Z_full, kind)
+    p, cols = res.k_ar, list(Z_full.columns)
+    preds, lows, ups = [], [], []
+    for s in range(0, len(pos), step):
+        e = min(s + horizon, len(pos))
+        t = pos[s]                       # 예측 첫날 위치. 원점은 t-1
+        hist_w = W_full.iloc[t - p:t].values
+        if np.isnan(hist_w).any():
+            raise ValueError("VAR 초기값에 결측이 있음 (차분 초기 구간)")
+        xf = X_full.iloc[t:t + (e - s)].values if X_full is not None else None
+        if alpha is None:
+            path = res.forecast(hist_w, steps=e - s, exog_future=xf)
+            lo = hi = np.full_like(path, np.nan)
+        else:
+            path, lo, hi = res.forecast_interval(hist_w, steps=e - s, alpha=alpha, exog_future=xf)
+        hist_z = Z_full.iloc[:t].values
+        z_path = _invert(path, hist_z, kind)
+        if kind == "level" or (kind == "D7" and e - s <= 7):
+            z_lo, z_hi = _invert(lo, hist_z, kind), _invert(hi, hist_z, kind)
+        else:
+            z_lo = z_hi = np.full_like(path, np.nan)
+        keep = min(step, e - s)
+        idx = Z_full.index[t:t + keep]
+        preds.append(pd.DataFrame(z_path[:keep], index=idx, columns=cols))
+        lows.append(pd.DataFrame(z_lo[:keep], index=idx, columns=cols))
+        ups.append(pd.DataFrame(z_hi[:keep], index=idx, columns=cols))
+    out = {"pred": pd.concat(preds), "lower": pd.concat(lows), "upper": pd.concat(ups)}
+    assert out["pred"].index.equals(eval_index), "예측 날짜와 평가 날짜 불일치"
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 4. VARMA / VARMAX (상태공간 MLE)
+# ---------------------------------------------------------------------------
+class Standardizer:
+    """학습 구간 평균·표준편차로 표준화. VARMAX 최적화 수렴을 돕는다 (평가 구간 정보 미사용)."""
+
+    def __init__(self, train: pd.DataFrame):
+        self.mu, self.sd = train.mean(), train.std()
+
+    def fwd(self, Z):
+        return (Z - self.mu) / self.sd
+
+    def inv(self, S):
+        return S * self.sd + self.mu
+
+    def inv_scale(self, S):          # 구간 폭처럼 평균 이동이 없는 양
+        return S * self.sd
+
+
+def fit_varmax(S_train: pd.DataFrame, order: tuple, X_train: pd.DataFrame | None = None,
+               trend: str = "c", maxiter: int = 1000, start_params=None):
+    """VARMAX MLE. L-BFGS 가 수렴 판정을 못 받으면 그 해에서 Powell 로 다시 최적화한다.
+
+    반환: (결과, 수렴여부, 사용한 최적화 방법)
+    VARMA 계열은 식별 문제 때문에 우도 곡면이 평평해 L-BFGS 의 수렴 판정이 자주 실패한다.
+    start_params 를 주면 그 값에서 시작한다 (예: 학습 구간 추정값으로 학습+검증 재적합을 시작).
+    """
+    from statsmodels.tsa.statespace.varmax import VARMAX
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        model = VARMAX(S_train, exog=X_train, order=order, trend=trend)
+        res = model.fit(start_params=start_params, disp=False, maxiter=maxiter)
+        method = "lbfgs"
+        if not res.mle_retvals.get("converged", False):
+            res2 = model.fit(start_params=res.params, method="powell", disp=False, maxiter=maxiter * 5)
+            if res2.llf >= res.llf - 1e-6:
+                res, method = res2, "lbfgs→powell"
+    return res, bool(res.mle_retvals.get("converged", False)), method
+
+
+def statespace_rolling_forecast(res, S_eval: pd.DataFrame, X_eval: pd.DataFrame | None = None,
+                                horizon: int = 1, step: int = 1, alpha: float | None = None):
+    """다변량 상태공간 모형(VARMAX) 롤링 예측. 파라미터 고정, extend 로 실제값만 갱신.
+
+    S_eval 은 학습 마지막 시점 바로 다음부터 이어지는 연속 구간이어야 한다
+    (경계 주를 포함해 넘기고, 점수는 평가 주만 골라 계산한다).
+    시간 복잡도: 원점 R 개 × O(k_state²) 필터 갱신 → O(R·k_state²)
+    """
+    last = pd.Timestamp(res.model.data.row_labels[-1])
+    gap = S_eval.index[0] - last
+    if len(S_eval) > 1 and gap != S_eval.index[1] - S_eval.index[0]:
+        raise ValueError("S_eval 이 학습 구간 바로 다음 시점부터 시작하지 않음")
+    preds, lows, ups = [], [], []
+    cur, n = res, len(S_eval)
+    use_x = cur.model.exog is not None
+    warnings.filterwarnings("ignore", message="Estimation of VARMA")
+    for s in range(0, n, step):
+        e = min(s + horizon, n)
+        keep = min(step, e - s)
+        fc = cur.get_forecast(steps=e - s, exog=X_eval.iloc[s:e] if use_x else None)
+        idx = S_eval.index[s:s + keep]
+        preds.append(pd.DataFrame(np.asarray(fc.predicted_mean)[:keep], index=idx, columns=S_eval.columns))
+        if alpha is not None:
+            ci = np.asarray(fc.conf_int(alpha=alpha))
+            k = S_eval.shape[1]
+            lows.append(pd.DataFrame(ci[:keep, :k], index=idx, columns=S_eval.columns))
+            ups.append(pd.DataFrame(ci[:keep, k:], index=idx, columns=S_eval.columns))
+        cur = cur.extend(S_eval.iloc[s:s + keep], exog=X_eval.iloc[s:s + keep] if use_x else None)
+    out = {"pred": pd.concat(preds)}
+    if alpha is not None:
+        out["lower"], out["upper"] = pd.concat(lows), pd.concat(ups)
+    assert out["pred"].index.equals(S_eval.index)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 5. SES / HWES 롤링 예측
+# ---------------------------------------------------------------------------
+def fit_es(z_train: pd.Series, kind: str, seasonal_periods: int = 7, damped: bool = True):
+    """kind='SES'  : 단순 지수평활 (수준만)
+       kind='HWES' : Holt-Winters 가법 (감쇠 추세 + 가법 계절, 기본 주기 7)
+    log1p 척도에서 가법 계절 = 원 척도에서 승법 계절."""
+    from statsmodels.tsa.holtwinters import ExponentialSmoothing, SimpleExpSmoothing
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        if kind == "SES":
+            return SimpleExpSmoothing(z_train, initialization_method="estimated").fit()
+        if kind == "HWES":
+            return ExponentialSmoothing(z_train, trend="add", damped_trend=damped, seasonal="add",
+                                        seasonal_periods=seasonal_periods,
+                                        initialization_method="estimated").fit()
+    raise ValueError("kind 는 'SES' 또는 'HWES'")
+
+
+def _es_known(res, z):
+    """학습 결과의 평활계수·초기상태를 고정한 채 z 전체를 필터링한 결과."""
+    from statsmodels.tsa.holtwinters import ExponentialSmoothing
+
+    m = res.model
+    p = res.params
+    kw = dict(trend=m.trend, damped_trend=m.damped_trend, seasonal=m.seasonal,
+              seasonal_periods=m.seasonal_periods, initialization_method="known",
+              initial_level=p["initial_level"])
+    if m.trend:
+        kw["initial_trend"] = p["initial_trend"]
+    if m.seasonal:
+        kw["initial_seasonal"] = p["initial_seasons"]
+    fit_kw = {k: p[k] for k in ("smoothing_level", "smoothing_trend", "smoothing_seasonal", "damping_trend")
+              if k in p and p[k] is not None and not (isinstance(p[k], float) and np.isnan(p[k]))}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return ExponentialSmoothing(z, **kw).fit(optimized=False, **fit_kw)
+
+
+def es_rolling_forecast(res, z_full: pd.Series, eval_index: pd.DatetimeIndex,
+                        horizon: int = nt.HORIZON, step: int = nt.STEP) -> pd.Series:
+    """지수평활 롤링 예측. 원점마다 '원점까지의 실제값' 만으로 상태를 갱신하고 h일 예측.
+
+    파라미터(평활계수, 초기상태)는 학습 구간 추정값으로 고정한다.
+    시간 복잡도: 원점 R 개 × O(n) 필터 → O(R·n). 일별 1년 평가에서 R≈53.
+    """
+    pos = z_full.index.get_indexer(eval_index)
+    if (pos < 0).any() or not (np.diff(pos) == 1).all():
+        raise ValueError("eval_index 는 z_full 안의 연속 날짜여야 합니다")
+    start = z_full.index.get_loc(res.model.data.row_labels[0])
+    out = []
+    for s in range(0, len(pos), step):
+        e = min(s + horizon, len(pos))
+        t = pos[s]
+        r = _es_known(res, z_full.iloc[start:t])
+        f = np.asarray(r.forecast(e - s))
+        keep = min(step, e - s)
+        out.append(pd.Series(f[:keep], index=z_full.index[t:t + keep]))
+    pred = pd.concat(out)
+    assert pred.index.equals(eval_index)
+    return pred
+
+
+# ---------------------------------------------------------------------------
+# 6. 평가 도우미
+# ---------------------------------------------------------------------------
+def metrics_table(Y_true: pd.DataFrame, Y_pred: pd.DataFrame, Y_train: pd.DataFrame,
+                  model: str, m: int = nt.SEASON) -> pd.DataFrame:
+    """질환별 nt.metrics 를 한 표로. 행 = (모형, 질환)."""
+    rows = []
+    for c in Y_true.columns:
+        d = nt.metrics(Y_true[c], Y_pred[c], Y_train[c], m=m)
+        rows.append({"모형": model, "질환": c.replace("진료건수", ""), **d})
+    return pd.DataFrame(rows).set_index(["모형", "질환"])
+
+
+def residual_lb(resid: pd.DataFrame, lags=(7, 14, 28), model_df: int = 0) -> pd.DataFrame:
+    """질환별 Ljung–Box p 값 표."""
+    from statsmodels.stats.diagnostic import acorr_ljungbox
+
+    out = {}
+    for c in resid.columns:
+        r = resid[c].dropna()
+        lb = acorr_ljungbox(r, lags=list(lags), model_df=model_df)
+        out[c.replace("진료건수", "")] = lb["lb_pvalue"].values
+    return pd.DataFrame(out, index=[f"LB lag{l} p" for l in lags]).T
