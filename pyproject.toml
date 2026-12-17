@@ -1,0 +1,14 @@
+[project]
+name = "nhis-timeseries-team5"
+version = "1.0.0"
+description = "5차 팀프로젝트: NHIS 전국 일별 진료건수 질환별 시계열 분석 공통 템플릿"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["slow: 노트북 전체 실행처럼 오래 걸리는 테스트 (제외: -m 'not slow')"]
+filterwarnings = ["ignore::FutureWarning", "ignore::UserWarning"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
