@@ -133,3 +133,43 @@ def test_mv_notebook_runs_end_to_end(fake_csv, tmp_path, monkeypatch):
     assert expected <= set(os.listdir(out))
     summary = pd.read_csv(out / "summary.csv", encoding="utf-8-sig")
     assert set(summary["질환"]) == {"감기", "눈병", "천식", "피부염"} and (summary["테스트 MASE"] > 0).all()
+
+
+# ---------------------------------------------------------------------------
+# VARMAX 최적화 예외 처리 (서버에서 난 LinAlgError: Schur decomposition solver error)
+# ---------------------------------------------------------------------------
+def _small_weekly(n=120, seed=1):
+    rng = np.random.default_rng(seed)
+    e = rng.standard_normal((n, 2))
+    y = np.zeros((n, 2))
+    for t in range(1, n):
+        y[t] = 0.5 * y[t - 1] + e[t]
+    return pd.DataFrame(y, columns=["a", "b"], index=pd.date_range("2015-01-04", periods=n, freq="W-SUN"))
+
+
+def _patch_fit(monkeypatch, fail_methods):
+    from statsmodels.tsa.statespace.varmax import VARMAX
+    orig = VARMAX.fit
+    calls = []
+
+    def fake(self, *a, method="lbfgs", **kw):
+        calls.append(method)
+        if method in fail_methods:
+            raise np.linalg.LinAlgError("Schur decomposition solver error.")
+        return orig(self, *a, method=method, **kw)
+
+    monkeypatch.setattr(VARMAX, "fit", fake)
+    return calls
+
+
+def test_fit_varmax_falls_back_when_lbfgs_fails(monkeypatch):
+    calls = _patch_fit(monkeypatch, {"lbfgs"})
+    res, ok, method = mv.fit_varmax(_small_weekly(), (1, 0), maxiter=200)
+    assert calls[0] == "lbfgs" and method in ("powell", "nm")
+    assert np.isfinite(res.llf)
+
+
+def test_fit_varmax_raises_clear_error_when_all_fail(monkeypatch):
+    _patch_fit(monkeypatch, {"lbfgs", "powell", "nm"})
+    with pytest.raises(mv.VarmaxFitError):
+        mv.fit_varmax(_small_weekly(), (1, 0), maxiter=50)

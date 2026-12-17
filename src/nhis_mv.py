@@ -196,26 +196,63 @@ class Standardizer:
         return S * self.sd
 
 
+class VarmaxFitError(RuntimeError):
+    """모든 최적화 시도가 수치 오류로 실패했을 때."""
+
+
+_NUMERIC_ERRORS = (np.linalg.LinAlgError, ValueError, FloatingPointError, OverflowError)
+
+
+def _try_fit(model, **kw):
+    """한 번의 최적화. 수치 오류(예: 비정상 영역 근처에서 Lyapunov 방정식의
+    Schur 분해 실패)나 유한하지 않은 우도는 None 으로 돌려준다."""
+    try:
+        res = model.fit(disp=False, **kw)
+    except _NUMERIC_ERRORS:
+        return None
+    if not np.isfinite(res.llf):
+        return None
+    return res
+
+
 def fit_varmax(S_train: pd.DataFrame, order: tuple, X_train: pd.DataFrame | None = None,
                trend: str = "c", maxiter: int = 1000, start_params=None):
-    """VARMAX MLE. L-BFGS 가 수렴 판정을 못 받으면 그 해에서 Powell 로 다시 최적화한다.
+    """VARMAX MLE 를 여러 최적화 경로로 시도하고 가장 좋은 해를 고른다.
 
-    반환: (결과, 수렴여부, 사용한 최적화 방법)
-    VARMA 계열은 식별 문제 때문에 우도 곡면이 평평해 L-BFGS 의 수렴 판정이 자주 실패한다.
-    start_params 를 주면 그 값에서 시작한다 (예: 학습 구간 추정값으로 학습+검증 재적합을 시작).
+    시도 순서 (수치 오류가 나면 그 시도만 건너뛴다)
+      1) L-BFGS (start_params 가 있으면 거기서, 없으면 statsmodels 기본 시작값)
+      2) 1) 이 수렴 판정을 못 받았으면 그 해에서 Powell
+      3) 1)·2) 가 모두 수치 오류였으면 Powell 을 기본 시작값에서, 이어서 Nelder–Mead
+    반환: (결과, 수렴여부, 사용한 최적화 방법). 모든 시도가 실패하면 VarmaxFitError.
+
+    VARMA 계열은 식별 문제 때문에 우도 곡면이 평평해 수렴 판정이 자주 실패하고,
+    최적화가 정상성 경계 가까이 가면 초기 공분산(이산 Lyapunov 방정식) 계산이
+    'Schur decomposition solver error' 로 실패할 수 있다. 라이브러리·BLAS 버전에 따라
+    발생 여부가 달라서, 예외를 잡고 다른 경로로 다시 시도한다.
     """
     from statsmodels.tsa.statespace.varmax import VARMAX
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         model = VARMAX(S_train, exog=X_train, order=order, trend=trend)
-        res = model.fit(start_params=start_params, disp=False, maxiter=maxiter)
-        method = "lbfgs"
-        if not res.mle_retvals.get("converged", False):
-            res2 = model.fit(start_params=res.params, method="powell", disp=False, maxiter=maxiter * 5)
-            if res2.llf >= res.llf - 1e-6:
-                res, method = res2, "lbfgs→powell"
-    return res, bool(res.mle_retvals.get("converged", False)), method
+        tried = []
+        best, method = _try_fit(model, start_params=start_params, maxiter=maxiter), "lbfgs"
+        tried.append(("lbfgs", best))
+        if best is not None and not best.mle_retvals.get("converged", False):
+            r = _try_fit(model, start_params=best.params, method="powell", maxiter=maxiter * 5)
+            tried.append(("lbfgs→powell", r))
+        if best is None:
+            for meth in ("powell", "nm"):
+                r = _try_fit(model, start_params=start_params, method=meth, maxiter=maxiter * 5)
+                tried.append((meth, r))
+                if r is not None and r.mle_retvals.get("converged", False):
+                    break
+        ok = [(m, r) for m, r in tried if r is not None]
+        if not ok:
+            raise VarmaxFitError(f"VARMAX{order} 의 모든 최적화 시도가 수치 오류로 실패")
+        # 수렴한 해를 먼저, 그 안에서 로그우도가 큰 해
+        method, best = max(ok, key=lambda t: (bool(t[1].mle_retvals.get("converged", False)), t[1].llf))
+    return best, bool(best.mle_retvals.get("converged", False)), method
 
 
 def statespace_rolling_forecast(res, S_eval: pd.DataFrame, X_eval: pd.DataFrame | None = None,
