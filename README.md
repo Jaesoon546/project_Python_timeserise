@@ -79,8 +79,8 @@ sudo chown -R p3-room:p3-room "$W"
 | 4 | 학습·검증·테스트 분할 (팀 공통) | `nt.split` |
 | 5 | 정상성: 원본·d=1·D=1(7)·복합 차분의 ADF·KPSS | `nt.stationarity_table` |
 | 6 | ACF·PACF (계절 시차 7·14·21·28 표시) | `plot_acf`, `plot_pacf` |
-| 7 | 기준(전주 같은 요일) vs ARIMA·SARIMA·SARIMAX 후보, 검증 구간 비교 | `nt.compare_candidates` |
-| 8 | 최종 모형 학습+검증 재적합, 테스트 7일 롤링 예측, 95% 구간 | `nt.rolling_forecast`, `nt.metrics` |
+| 7 | 연간 푸리에 K 선택(1~4), 기준(전주 같은 요일) vs ARIMA·SARIMA·SARIMAX·음이항 회귀 후보, 검증 구간 비교 | `nt.select_fourier_k`, `nt.compare_candidates`, `nt.fit_negbin` |
+| 8 | 최종 모형 학습+검증 재적합, 테스트 7일 롤링 예측, 95% 구간, 예측 기간(1~7일 앞)별 오차 | `nt.rolling_forecast`, `nt.rolling_forecast_paths`, `nt.metrics_by_horizon` |
 | 9 | 잔차 진단: Ljung–Box(7·14·28), Jarque–Bera, 진단 그림 | `nt.residual_tests` |
 | 10 | 팀 취합용 `summary.csv` 저장 | `nt.save_table` |
 | 11 | 보고서 작성 칸 (4차 형식: 알고리즘·복잡도, 사용 함수, 예외처리·검증, 결과 해석, 한계·개선) | |

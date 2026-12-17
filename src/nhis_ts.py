@@ -367,6 +367,164 @@ def compare_candidates(z_train, z_valid, y_train, y_valid, candidates, X_train=N
 
 
 # ---------------------------------------------------------------------------
+# 7-1. 참고논문 기반 보강 (공통 가이드라인 2장)
+#   - 예측 기간(h)별 지표: Jeon 2024 (PLOS ONE) 처럼 1·7일 앞 성능을 따로 본다
+#   - 음이항 회귀: Baek 2021, Jang·Chun 2021 처럼 과산포 카운트를 직접 모델링한다
+#   - 연간 푸리에 K 선택: Lee 2020 에서 질환별 계절 모양이 달라 K 를 검증으로 고른다
+#   세 함수 모두 index 의 freq 와 무관하게 동작한다 (일별·주별·월별 공용).
+# ---------------------------------------------------------------------------
+def rolling_forecast_paths(res, z_eval: pd.Series, exog_eval: pd.DataFrame | None = None,
+                           horizon: int = HORIZON, step: int = STEP) -> pd.DataFrame:
+    """rolling_forecast 와 같은 원점에서 예측하되, 원점마다 horizon 개를 모두 남긴다.
+
+    반환: 열 [origin, h, pred] (index = 예측 대상 날짜). h=1 은 원점 다음 날(기간).
+    평가 구간 끝을 넘는 예측은 만들지 않으므로 마지막 원점은 h 가 짧을 수 있다.
+    시간 복잡도는 rolling_forecast 와 같다 O(n·k²), 공간 O(n·horizon/step).
+    """
+    if horizon < 1 or step < 1:
+        raise ValueError("horizon, step 은 1 이상이어야 함")
+    use_exog = res.model.exog is not None
+    if use_exog and exog_eval is None:
+        raise ValueError("외생변수로 적합한 모형인데 exog_eval 이 없음")
+    parts, cur, n = [], res, len(z_eval)
+    for s in range(0, n, step):
+        e = min(s + horizon, n)
+        x_f = exog_eval.iloc[s:e] if use_exog else None
+        fc = cur.get_forecast(steps=e - s, exog=x_f)
+        parts.append(pd.DataFrame({
+            "origin": z_eval.index[s], "h": np.arange(1, e - s + 1),
+            "pred": np.asarray(fc.predicted_mean)}, index=z_eval.index[s:e]))
+        keep = min(step, n - s)
+        x_o = exog_eval.iloc[s:s + keep] if use_exog else None
+        cur = cur.extend(z_eval.iloc[s:s + keep], exog=x_o)
+    return pd.concat(parts)
+
+
+def metrics_by_horizon(y_true: pd.Series, paths: pd.DataFrame, y_train: pd.Series,
+                       m: int = SEASON, use_log: bool = False,
+                       buckets: dict | None = None) -> pd.DataFrame:
+    """예측 기간별 지표표. buckets 를 주면 구간으로 묶는다.
+
+    예) 일별: buckets=None → h=1..7 각각 / 월별: buckets={"1~12": (1, 12), "13~24": (13, 24)}
+    paths 는 rolling_forecast_paths 결과 (모델 척도면 use_log 로 되돌린다).
+    """
+    if not {"h", "pred"}.issubset(paths.columns):
+        raise ValueError("paths 에 h, pred 열이 필요함 (rolling_forecast_paths 결과)")
+    pred = from_model_scale(paths["pred"], use_log)
+    if buckets is None:
+        buckets = {f"h={h}": (h, h) for h in sorted(paths["h"].unique())}
+    rows = {}
+    for name, (a, b) in buckets.items():
+        sel = paths["h"].between(a, b).values
+        if not sel.any():
+            raise ValueError(f"{name}: 해당 예측 기간의 예측이 없음")
+        rows[name] = metrics(y_true, pred[sel], y_train, m)
+    return pd.DataFrame(rows).T
+
+
+def _count_design(X: pd.DataFrame | None, index: pd.DatetimeIndex,
+                  y_hist: pd.Series | None = None, lags: tuple = ()) -> pd.DataFrame:
+    """음이항 회귀 설계행렬: 상수 + 선형 추세(연 단위) + (일별이면) 요일 더미 + 외생변수 + 지연값.
+
+    지연값은 log1p(y_{t-L}) 이다. L 이 예측 기간 이상이면 예측 시점에 이미 관측된 값이라 누수가 없다.
+    """
+    D = pd.DataFrame(index=index)
+    D["const"] = 1.0
+    D["trend_yr"] = (index - pd.Timestamp(START)).days.values / YEAR
+    if pd.infer_freq(index[:30]) == "D":           # 일별이면 요일 효과 (월요일 기준)
+        for d, nm in enumerate(["tue", "wed", "thu", "fri", "sat", "sun"], start=1):
+            D[f"dow_{nm}"] = (index.dayofweek == d).astype(float)
+    if X is not None:
+        if not X.index.equals(index):
+            raise ValueError("외생변수와 목표 시계열의 날짜가 다름")
+        D = D.join(X.astype(float))
+    for L in lags:
+        if y_hist is None:
+            raise ValueError("지연값을 쓰려면 y_hist 가 필요함")
+        D[f"lag{L}"] = np.log1p(y_hist.shift(L).reindex(index).astype(float))
+    if D.isna().any().any():
+        raise ValueError("설계행렬에 결측 (지연값에 필요한 과거 자료 부족)")
+    leak = [c for c in D.columns if c.endswith("_phase_eda")]
+    assert not leak, f"누수 변수 포함: {leak}"
+    return D
+
+
+def fit_negbin(y: pd.Series, X: pd.DataFrame | None = None, lags: tuple = (7, 14),
+               horizon: int = HORIZON, maxiter: int = 500):
+    """음이항(NB2) 회귀를 원 척도 건수에 적합. log 링크라 계수 exp(b) 는 '배율'로 해석한다.
+
+    평균 μ_t = exp(상수 + 추세 + 요일 + Xβ + Σ γ_L·log1p(y_{t-L})), 분산 μ + αμ² (α>0 이면 과산포).
+    lags 는 모두 horizon 이상이어야 한다: 그래야 h ≤ horizon 예측에 쓰는 지연값이 원점 이전 관측값이다.
+    학습 구간 앞부분 max(lags) 개는 지연값이 없어 적합에서 빠진다.
+    시간 복잡도: 뉴턴 반복 I 회 × O(n·p²), 공간 O(n·p) (p = 설계행렬 열 수).
+    반환: (결과 객체, 수렴 여부). 추정한 과산포 α 는 res.nhis_alpha.
+    """
+    import statsmodels.api as sm
+
+    if (y < 0).any() or y.isna().any():
+        raise ValueError("음이항 회귀는 결측 없는 0 이상 건수가 필요함")
+    if lags and min(lags) < horizon:
+        raise ValueError(f"지연 {min(lags)} < 예측 기간 {horizon}: 예측 시점에 모르는 값을 쓰게 됨")
+    k = max(lags) if lags else 0
+    D = _count_design(None if X is None else X.iloc[k:], y.index[k:], y, lags)
+    yy = y.iloc[k:].astype(float)
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        # 1) Poisson GLM → 2) 보조회귀로 과산포 α 추정 (Cameron–Trivedi) → 3) α 고정 NB GLM(IRLS)
+        #    α 와 β 를 함께 뉴턴법으로 푸는 것보다 대규모 건수에서 수치적으로 안정적이다.
+        mu = sm.GLM(yy, D, family=sm.families.Poisson()).fit().fittedvalues
+        for _ in range(2):
+            aux = ((yy - mu) ** 2 - yy) / mu
+            alpha = max(float(np.sum(aux * mu) / np.sum(mu ** 2)), 1e-8)
+            res = sm.GLM(yy, D, family=sm.families.NegativeBinomial(alpha=alpha)).fit(maxiter=maxiter)
+            mu = res.fittedvalues
+    converged = bool(res.converged) and np.isfinite(res.params).all()
+    if any("converge" in str(x.message).lower() for x in w):
+        converged = False
+    res.nhis_alpha = alpha
+    res.nhis_lags = tuple(lags)
+    return res, converged
+
+
+def predict_negbin(res, index: pd.DatetimeIndex, X: pd.DataFrame | None = None,
+                   y_hist: pd.Series | None = None) -> pd.Series:
+    """적합한 음이항 회귀로 평균 건수 예측 (원 척도).
+
+    지연값을 쓴 모형이면 y_hist(실제값 전체 시계열)를 넘긴다. y_{t-L} 만 읽으므로
+    L ≥ 예측 기간이면 7일 롤링 예측과 같은 정보만 사용한다.
+    """
+    lags = getattr(res, "nhis_lags", ())
+    D = _count_design(X, index, y_hist, lags)
+    names = list(res.model.exog_names)
+    missing = [c for c in names if c not in D.columns]
+    if missing:
+        raise ValueError(f"예측용 외생변수에 열이 없음: {missing}")
+    return pd.Series(np.asarray(res.predict(D[names])), index=index, name="negbin")
+
+
+def select_fourier_k(df_ts: pd.DataFrame, z_train, z_valid, y_train, y_valid, cand: Candidate,
+                     ks=(1, 2, 3, 4), use_covid: bool = True, use_log: bool = True) -> pd.DataFrame:
+    """같은 SARIMAX 후보에 연간 푸리에 항 개수 K 만 바꿔 검증 지표를 비교한다.
+
+    cand.use_exog 는 True 여야 한다. 반환 표는 검증 MASE 오름차순.
+    시간 복잡도: len(ks) × (SARIMAX 적합 + 롤링 예측).
+    """
+    if not cand.use_exog:
+        raise ValueError("푸리에 K 비교에는 use_exog=True 후보가 필요함")
+    if not ks:
+        raise ValueError("ks 가 비어 있음")
+    rows = []
+    for k in ks:
+        X = make_exog(df_ts, use_covid=use_covid, fourier_k=k)
+        X_tr, X_va = X.loc[z_train.index], X.loc[z_valid.index]
+        c = Candidate(f"{cand.name} K={k}", cand.order, cand.seasonal_order, True, cand.trend)
+        tab, _ = compare_candidates(z_train, z_valid, y_train, y_valid, [c], X_tr, X_va, use_log)
+        rows.append(tab.assign(K=k))
+    out = pd.concat(rows)
+    return out.sort_values("MASE") if "MASE" in out else out
+
+
+# ---------------------------------------------------------------------------
 # 8. 잔차 진단
 # ---------------------------------------------------------------------------
 def residual_tests(res, lags=(7, 14, 28), skip: int = SEASON + 1) -> pd.DataFrame:
