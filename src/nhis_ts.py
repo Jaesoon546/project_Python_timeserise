@@ -1,7 +1,11 @@
-"""5차 팀프로젝트 공통 시계열 분석 모듈 (NHIS 전국 일별 진료건수).
+"""5차 팀프로젝트 공통 시계열 분석 모듈 (NHIS 전국 진료건수).
 
 네 명의 질환 담당자가 같은 분할, 같은 지표, 같은 비교 기준으로 결과를 내도록
 공통 상수와 함수를 한곳에 모았다. 노트북에서는 DISEASE 값만 바꿔서 쓴다.
+
+팀 기준 (2026-12-17 확정): 원자료는 일별이지만 분석 단위는 **월별 합계**이고,
+원점에서 **24개월 앞**을 한 번에 예측한다. 검증·테스트는 각각 24개월이다.
+일별 함수(make_exog, seasonal_naive 의 lag 기본값, DAILY_* 상수)는 EDA 와 다변량 모듈용으로 남겨 둔다.
 
 주의: *_phase_eda 열은 전체 기간(테스트 포함)으로 만든 변수라 EDA 전용이다.
       예측 모델의 입력(exog)에 넣으면 데이터 누수가 생긴다.
@@ -31,16 +35,27 @@ DISEASES = {
 TARGET_COLS = [v["col"] for v in DISEASES.values()]
 PHASE_COLS = [v["phase"] for v in DISEASES.values()]
 
-# 추천 분할: 테스트는 마지막 1년(모든 계절 포함), 검증은 그 직전 1년
+# 팀 분할 (12/17 확정): 테스트 = 마지막 24개월, 검증 = 그 앞 24개월, 학습 = 그 이전 80개월.
+# 날짜 경계라 월별(MS)·일별 인덱스 모두에 그대로 쓸 수 있다.
 SPLIT = {
-    "train": ("2014-01-01", "2022-08-31"),
-    "valid": ("2022-09-01", "2023-08-31"),
-    "test":  ("2023-09-01", "2024-08-31"),
+    "train": ("2014-01-01", "2020-08-31"),
+    "valid": ("2020-09-01", "2022-08-31"),
+    "test":  ("2022-09-01", "2024-08-31"),
 }
-HORIZON = 7        # 한 번에 7일 앞까지 예측
-STEP = 7           # 예측 원점을 7일씩 이동 (주 1회 예측 갱신)
-SEASON = 7         # 주간 계절 주기
-FOURIER_K = 3      # 연간 계절성 푸리에 항 개수 (sin/cos 각 K개)
+FREQ = "MS"        # 월 시작일 인덱스
+SEASON = 12        # 연간 계절 주기 (개월)
+HORIZON = 24       # 원점에서 24개월 앞까지 한 번에 예측
+STEP = 24          # 원점 이동 간격 = HORIZON → 평가 구간 24개월을 한 번에 예측 (중간 실제값 미사용)
+N_MONTHS = 128     # 2014-01 ~ 2024-08
+# 롤링 원점 교차검증 원점 (검증 영역 2022-08 까지 안에서 24개월씩 예측). 마지막 원점 = 고정 검증 구간
+CV_ORIGINS = ("2018-08-31", "2019-08-31", "2020-08-31")
+MONTHLY_FOURIER_K = 0   # 월별 기본은 분기 더미로 계절성 표현. 푸리에를 쓰려면 1~6
+
+# 일별 기준 (EDA·다변량 모듈용)
+DAILY_SEASON = 7
+DAILY_HORIZON = 7
+DAILY_STEP = 7
+FOURIER_K = 3      # 일별 make_exog 의 연간 푸리에 항 개수 (sin/cos 각 K개)
 YEAR = 365.25
 
 # 코로나19 방역 기간 더미: 데이터로 추정한 phase_eda 와 달리 정책 일자로 미리 정한 값이라
@@ -192,6 +207,105 @@ def make_exog(df_ts: pd.DataFrame, use_covid: bool = True, fourier_k: int = FOUR
     return X.astype(float)
 
 
+def to_monthly(df_ts: pd.DataFrame) -> pd.DataFrame:
+    """일별 자료(prepare 결과)를 월별로 집계한다. 인덱스는 월 시작일(freq=MS).
+
+    열: 4질환 진료건수 월 합계, n_days(달력 일수), n_workdays(주말·공휴일 아닌 날),
+        n_holiday_weekday(평일 공휴일), covid_days(방역기간에 든 날 수).
+    모두 달력으로 미리 아는 값이라 예측 시점 누수가 없다. 불완전한 달이 있으면 ValueError.
+    시간 복잡도 O(n), 공간 O(n/30).
+    """
+    need = [*TARGET_COLS, "is_holiday", "is_weekend"]
+    miss = [c for c in need if c not in df_ts.columns]
+    if miss:
+        raise ValueError(f"월별 집계에 필요한 열 없음: {miss}")
+    idx = df_ts.index
+    hol, wkend = df_ts["is_holiday"].astype(int), df_ts["is_weekend"].astype(int)
+    a, b = COVID_PERIOD
+    daily = pd.DataFrame({
+        **{c: df_ts[c].astype(float) for c in TARGET_COLS},
+        "n_days": 1,
+        "n_workdays": ((hol == 0) & (wkend == 0)).astype(int),
+        "n_holiday_weekday": ((hol == 1) & (wkend == 0)).astype(int),
+        "covid_days": ((idx >= a) & (idx <= b)).astype(int),
+    }, index=idx)
+    m = daily.resample(FREQ).sum()
+    full_days = m.index.days_in_month
+    if (m["n_days"].values != full_days).any():
+        bad = m.index[m["n_days"].values != full_days].strftime("%Y-%m").tolist()
+        raise ValueError(f"일수가 모자란 달: {bad}")
+    return m.asfreq(FREQ)
+
+
+def make_exog_monthly(dfm: pd.DataFrame, use_covid: bool = True, use_quarter: bool = True,
+                      use_workdays: bool = True, fourier_k: int = MONTHLY_FOURIER_K) -> pd.DataFrame:
+    """월별 SARIMAX·음이항 외생변수. 모두 달력·정책 일자로 미리 아는 값이다.
+
+    - Q2·Q3·Q4   : 분기 더미 (1분기 기준). fourier_k ≥ 1 이면 대신 연간 푸리에 sin/cos 를 쓴다
+    - workdays   : 그 달의 진료일수(평일 중 공휴일 아닌 날) − 21 (중심화, 계수 = 진료일 하루당 효과)
+    - covid      : 그 달 일수의 절반 이상이 방역기간(2020-02-23~2022-04-17)이면 1
+    계절 차분(D=1, s=12)을 쓰는 모형에는 분기 더미·푸리에를 넣지 않는다 (차분하면 사라짐).
+    """
+    miss = [c for c in ["n_days", "n_workdays", "covid_days"] if c not in dfm.columns]
+    if miss:
+        raise ValueError(f"to_monthly() 결과가 아님: {miss} 열 없음")
+    idx = dfm.index
+    X = pd.DataFrame(index=idx)
+    if fourier_k:
+        t = (idx.year - idx[0].year) * 12 + idx.month - 1
+        for k in range(1, fourier_k + 1):
+            X[f"sin{k}"] = np.sin(2 * np.pi * k * t / 12)
+            X[f"cos{k}"] = np.cos(2 * np.pi * k * t / 12)
+    elif use_quarter:
+        for q in (2, 3, 4):
+            X[f"Q{q}"] = (idx.quarter == q).astype(int)
+    if use_workdays:
+        X["workdays"] = dfm["n_workdays"].astype(float) - 21.0
+    if use_covid:
+        X["covid"] = (dfm["covid_days"] / dfm["n_days"] >= 0.5).astype(int)
+    leak = [c for c in X.columns if c.endswith("_phase_eda")]
+    assert not leak, f"누수 변수 포함: {leak}"
+    return X.astype(float)
+
+
+def rolling_origin_cv(y: pd.Series, candidates, dfm: pd.DataFrame | None = None,
+                      origins=CV_ORIGINS, horizon: int = HORIZON, use_log: bool = True,
+                      exog_kwargs: dict | None = None, m: int = SEASON) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """확장 창 롤링 원점 교차검증. 원점마다 그 이전 자료로 적합하고 다음 horizon 개월을 예측한다.
+
+    고정 검증 구간(2020-09~2022-08)이 방역기간과 겹쳐 결과가 그 시기에 좌우되는 문제를 보완한다.
+    마지막 예측 시점이 테스트 시작(2022-09) 이전이어야 하며, 아니면 ValueError.
+    기준(계절 나이브)도 같은 원점에서 함께 평가한다.
+    반환: (원점별 표, 후보별 평균 표 — MASE 오름차순)
+    시간 복잡도: 원점 R × 후보 K × SARIMAX 적합.
+    """
+    test_start = pd.Timestamp(SPLIT["test"][0])
+    rows = []
+    X_all = make_exog_monthly(dfm, **(exog_kwargs or {})) if dfm is not None else None
+    for o in origins:
+        o = pd.Timestamp(o)
+        tr = y.loc[:o]
+        ev = y.loc[o + pd.offsets.Day(1):].iloc[:horizon]
+        if len(ev) < horizon or ev.index[-1] >= test_start:
+            raise ValueError(f"원점 {o.date()}: 예측 구간이 테스트와 겹치거나 {horizon}개월이 안 됨")
+        base = seasonal_naive_origin(y, ev.index, m)
+        rows.append({"원점": o.date(), "모형": "기준: 전년 같은 달", **metrics(ev, base, tr, m)})
+        Xtr = X_all.loc[tr.index] if X_all is not None else None
+        Xev = X_all.loc[ev.index] if X_all is not None else None
+        if Xtr is not None:      # 학습 구간에서 변화가 없는 열(예: 2019년 원점의 covid)은 추정 불가 → 제외
+            keep = Xtr.columns[Xtr.nunique() > 1]
+            Xtr, Xev = Xtr[keep], Xev[keep]
+        tab, _ = compare_candidates(to_model_scale(tr, use_log), to_model_scale(ev, use_log), tr, ev,
+                                    candidates, Xtr, Xev, use_log, m)
+        for name, r in tab.iterrows():
+            rows.append({"원점": o.date(), "모형": name, **r.to_dict()})
+    per = pd.DataFrame(rows)
+    num = [c for c in ["MAE", "RMSE", "WAPE(%)", "MASE"] if c in per]
+    mean = per.groupby("모형")[num].mean().sort_values("MASE")
+    mean["원점 수"] = per.groupby("모형")["MASE"].count()
+    return per, mean
+
+
 # ---------------------------------------------------------------------------
 # 4. 변환
 # ---------------------------------------------------------------------------
@@ -209,9 +323,9 @@ def from_model_scale(z, use_log: bool):
 def metrics(y_true: pd.Series, y_pred: pd.Series, y_train: pd.Series, m: int = SEASON) -> dict:
     """MAE, RMSE, WAPE(%), MASE.
 
-    MASE 분모는 학습 구간에서 계절 나이브(m일 전 값) 의 평균 절대오차다.
-    질환마다 규모가 달라도 비교 가능하며, 1보다 작으면 '전주 같은 요일' 보다 낫다는 뜻.
-    MAPE 는 공휴일처럼 값이 매우 작은 날에 폭주하므로 WAPE 를 대신 쓴다.
+    MASE 분모는 학습 구간에서 계절 나이브(m 기간 전 값, 월별 기본 12) 의 평균 절대오차다.
+    질환마다 규모가 달라도 비교 가능하며, 1보다 작으면 학습 구간 '전년 같은 달' 오차보다 작다는 뜻.
+    MAPE 는 값이 매우 작은 시점에 폭주하므로 WAPE 를 주로 쓴다 (월 합계에서는 MAPE 도 보조로 가능).
     """
     y_true, y_pred = y_true.align(y_pred, join="inner")
     if len(y_true) == 0:
@@ -229,12 +343,25 @@ def metrics(y_true: pd.Series, y_pred: pd.Series, y_train: pd.Series, m: int = S
     }
 
 
-def seasonal_naive(y_full: pd.Series, index: pd.DatetimeIndex, lag: int = SEASON) -> pd.Series:
-    """비교 기준(baseline): 전주 같은 요일 값. 7일 앞 롤링 예측과 정확히 같은 정보만 사용."""
+def seasonal_naive(y_full: pd.Series, index: pd.DatetimeIndex, lag: int = DAILY_SEASON) -> pd.Series:
+    """일별 비교 기준: lag 일 전 값 (기본 전주 같은 요일). 예측 기간 ≤ lag 인 롤링 예측용."""
     pred = y_full.shift(lag).reindex(index)
     if pred.isna().any():
         raise ValueError("기준 예측에 필요한 과거 값이 부족함")
     return pred.rename("seasonal_naive")
+
+
+def seasonal_naive_origin(y_full: pd.Series, index: pd.DatetimeIndex, m: int = SEASON) -> pd.Series:
+    """월별 비교 기준: 원점(index 첫 시점 직전) 이전 마지막 m 개월 값을 예측 기간 동안 반복.
+
+    24개월 예측에서 단순 shift(12) 를 쓰면 13~24개월째에 예측 구간 안의 실제값을 쓰게 되므로
+    원점까지의 정보만 쓰도록 마지막 한 해를 그대로 이어 붙인다.
+    """
+    hist = y_full.loc[y_full.index < index[0]]
+    if len(hist) < m:
+        raise ValueError(f"기준 예측에 필요한 과거 {m}개 값이 부족함 ({len(hist)}개)")
+    last = hist.iloc[-m:].values
+    return pd.Series(np.resize(last, len(index)), index=index, name="seasonal_naive")
 
 
 # ---------------------------------------------------------------------------
@@ -288,7 +415,26 @@ class Candidate:
     order: tuple
     seasonal_order: tuple = (0, 0, 0, 0)
     use_exog: bool = False
-    trend: str | None = None
+    trend: str | None = None          # 차분이 없는 모형(d=0, D=0)은 "c" 로 절편을 넣는다
+    exog_cols: tuple | None = None    # 외생변수 일부만 쓸 때 열 이름 (None 이면 전부)
+
+
+def exog_for(cand: Candidate, X: pd.DataFrame | None) -> pd.DataFrame | None:
+    """후보가 쓰는 외생변수 열만 골라 돌려준다. use_exog=False 면 None.
+
+    exog_cols 중 X 에 없는 열은 건너뛴다 (예: 롤링 원점 검증에서 학습 구간에 변화가 없어 뺀 covid).
+    예) 계절 차분(D=1) 모형은 분기 더미를 빼고 exog_cols=("workdays", "covid") 만 쓴다.
+    """
+    if not cand.use_exog:
+        return None
+    if X is None:
+        raise ValueError(f"{cand.name}: use_exog=True 인데 외생변수가 없음")
+    if cand.exog_cols is None:
+        return X
+    cols = [c for c in cand.exog_cols if c in X.columns]
+    if not cols:
+        raise ValueError(f"{cand.name}: exog_cols {cand.exog_cols} 가 외생변수에 없음")
+    return X[cols]
 
 
 def fit_sarimax(z: pd.Series, cand: Candidate, exog: pd.DataFrame | None = None, maxiter: int = 200):
@@ -296,7 +442,7 @@ def fit_sarimax(z: pd.Series, cand: Candidate, exog: pd.DataFrame | None = None,
     from statsmodels.tsa.statespace.sarimax import SARIMAX
 
     model = SARIMAX(
-        z, exog=exog if cand.use_exog else None,
+        z, exog=exog_for(cand, exog),
         order=cand.order, seasonal_order=cand.seasonal_order, trend=cand.trend,
         enforce_stationarity=False, enforce_invertibility=False,
     )
@@ -311,7 +457,9 @@ def fit_sarimax(z: pd.Series, cand: Candidate, exog: pd.DataFrame | None = None,
 
 def rolling_forecast(res, z_eval: pd.Series, exog_eval: pd.DataFrame | None = None,
                      horizon: int = HORIZON, step: int = STEP, alpha: float | None = None):
-    """학습한 파라미터를 고정한 채, step 일마다 실제값을 붙이고 horizon 일을 예측한다.
+    """학습한 파라미터를 고정한 채, step 기간마다 실제값을 붙이고 horizon 기간을 예측한다.
+
+    월별 기본값(horizon = step = 24)에서는 평가 구간 24개월을 원점에서 한 번에 예측한다.
 
     매 원점에서 재추정하지 않으므로 빠르고, 평가 구간의 정보가 파라미터에 섞이지 않는다.
     시간 복잡도: 원점 수 R = n/step, 원점마다 O(step·k²) 필터 갱신 + O(horizon·k²) 예측
@@ -342,8 +490,8 @@ def rolling_forecast(res, z_eval: pd.Series, exog_eval: pd.DataFrame | None = No
 
 
 def compare_candidates(z_train, z_valid, y_train, y_valid, candidates, X_train=None, X_valid=None,
-                       use_log=True) -> tuple[pd.DataFrame, dict]:
-    """후보 모형을 학습 구간에 적합하고 검증 구간 7일 롤링 예측 지표로 비교."""
+                       use_log=True, m: int = SEASON) -> tuple[pd.DataFrame, dict]:
+    """후보 모형을 학습 구간에 적합하고 검증 구간 예측 지표로 비교 (월별: 원점에서 24개월 한 번에)."""
     if not candidates:
         raise ValueError("후보 모형 목록이 비어 있음")
     names = [c.name for c in candidates]
@@ -355,10 +503,10 @@ def compare_candidates(z_train, z_valid, y_train, y_valid, candidates, X_train=N
     for c in candidates:
         try:
             res, ok = fit_sarimax(z_train, c, X_train)
-            zhat = rolling_forecast(res, z_valid, X_valid if c.use_exog else None)
+            zhat = rolling_forecast(res, z_valid, exog_for(c, X_valid))
             yhat = from_model_scale(zhat, use_log)
-            m = metrics(y_valid, yhat, y_train)
-            rows.append({"모형": c.name, "수렴": ok, "AIC": res.aic, "BIC": res.bic, **m})
+            met = metrics(y_valid, yhat, y_train, m)
+            rows.append({"모형": c.name, "수렴": ok, "AIC": res.aic, "BIC": res.bic, **met})
             fitted[c.name] = res
         except Exception as ex:  # 한 후보 실패가 전체를 멈추지 않게
             rows.append({"모형": c.name, "수렴": False, "오류": str(ex)[:80]})
@@ -368,7 +516,7 @@ def compare_candidates(z_train, z_valid, y_train, y_valid, candidates, X_train=N
 
 # ---------------------------------------------------------------------------
 # 7-1. 참고논문 기반 보강 (공통 가이드라인 2장)
-#   - 예측 기간(h)별 지표: Jeon 2024 (PLOS ONE) 처럼 1·7일 앞 성능을 따로 본다
+#   - 예측 기간(h)별 지표: Jeon 2024 (PLOS ONE) 처럼 예측 기간별 성능을 따로 본다 (월별: 1~12·13~24개월)
 #   - 음이항 회귀: Baek 2021, Jang·Chun 2021 처럼 과산포 카운트를 직접 모델링한다
 #   - 연간 푸리에 K 선택: Lee 2020 에서 질환별 계절 모양이 달라 K 를 검증으로 고른다
 #   세 함수 모두 index 의 freq 와 무관하게 동작한다 (일별·주별·월별 공용).
@@ -449,12 +597,13 @@ def _count_design(X: pd.DataFrame | None, index: pd.DatetimeIndex,
     return D
 
 
-def fit_negbin(y: pd.Series, X: pd.DataFrame | None = None, lags: tuple = (7, 14),
+def fit_negbin(y: pd.Series, X: pd.DataFrame | None = None, lags: tuple = (),
                horizon: int = HORIZON, maxiter: int = 500):
     """음이항(NB2) 회귀를 원 척도 건수에 적합. log 링크라 계수 exp(b) 는 '배율'로 해석한다.
 
-    평균 μ_t = exp(상수 + 추세 + 요일 + Xβ + Σ γ_L·log1p(y_{t-L})), 분산 μ + αμ² (α>0 이면 과산포).
-    lags 는 모두 horizon 이상이어야 한다: 그래야 h ≤ horizon 예측에 쓰는 지연값이 원점 이전 관측값이다.
+    평균 μ_t = exp(상수 + 추세 + (일별이면 요일) + Xβ + Σ γ_L·log1p(y_{t-L})), 분산 μ + αμ² (α>0 이면 과산포).
+    월별 24개월 예측에서는 지연값 없이(lags=()) 달력·분기·방역 변수만으로 적합하는 것이 기본이다.
+    지연을 쓰려면 lags 는 모두 horizon 이상이어야 한다: 그래야 h ≤ horizon 예측에 쓰는 지연값이 원점 이전 관측값이다.
     학습 구간 앞부분 max(lags) 개는 지연값이 없어 적합에서 빠진다.
     시간 복잡도: 뉴턴 반복 I 회 × O(n·p²), 공간 O(n·p) (p = 설계행렬 열 수).
     반환: (결과 객체, 수렴 여부). 추정한 과산포 α 는 res.nhis_alpha.
@@ -502,11 +651,12 @@ def predict_negbin(res, index: pd.DatetimeIndex, X: pd.DataFrame | None = None,
     return pd.Series(np.asarray(res.predict(D[names])), index=index, name="negbin")
 
 
-def select_fourier_k(df_ts: pd.DataFrame, z_train, z_valid, y_train, y_valid, cand: Candidate,
-                     ks=(1, 2, 3, 4), use_covid: bool = True, use_log: bool = True) -> pd.DataFrame:
-    """같은 SARIMAX 후보에 연간 푸리에 항 개수 K 만 바꿔 검증 지표를 비교한다.
+def select_fourier_k(dfm: pd.DataFrame, z_train, z_valid, y_train, y_valid, cand: Candidate,
+                     ks=(0, 1, 2, 3), use_covid: bool = True, use_log: bool = True) -> pd.DataFrame:
+    """같은 SARIMAX 후보에 월별 외생변수의 계절 표현만 바꿔 검증 지표를 비교한다.
 
-    cand.use_exog 는 True 여야 한다. 반환 표는 검증 MASE 오름차순.
+    K=0 은 분기 더미(Q2~Q4), K≥1 은 분기 더미 대신 연간 푸리에 sin/cos K쌍(주기 12개월).
+    dfm 은 to_monthly() 결과. cand.use_exog 는 True 여야 한다. 반환 표는 검증 MASE 오름차순.
     시간 복잡도: len(ks) × (SARIMAX 적합 + 롤링 예측).
     """
     if not cand.use_exog:
@@ -515,9 +665,9 @@ def select_fourier_k(df_ts: pd.DataFrame, z_train, z_valid, y_train, y_valid, ca
         raise ValueError("ks 가 비어 있음")
     rows = []
     for k in ks:
-        X = make_exog(df_ts, use_covid=use_covid, fourier_k=k)
+        X = make_exog_monthly(dfm, use_covid=use_covid, fourier_k=k)
         X_tr, X_va = X.loc[z_train.index], X.loc[z_valid.index]
-        c = Candidate(f"{cand.name} K={k}", cand.order, cand.seasonal_order, True, cand.trend)
+        c = Candidate(f"{cand.name} K={k}", cand.order, cand.seasonal_order, True, cand.trend, cand.exog_cols)
         tab, _ = compare_candidates(z_train, z_valid, y_train, y_valid, [c], X_tr, X_va, use_log)
         rows.append(tab.assign(K=k))
     out = pd.concat(rows)
@@ -527,7 +677,7 @@ def select_fourier_k(df_ts: pd.DataFrame, z_train, z_valid, y_train, y_valid, ca
 # ---------------------------------------------------------------------------
 # 8. 잔차 진단
 # ---------------------------------------------------------------------------
-def residual_tests(res, lags=(7, 14, 28), skip: int = SEASON + 1) -> pd.DataFrame:
+def residual_tests(res, lags=(12, 24), skip: int = SEASON + 1) -> pd.DataFrame:
     """Ljung–Box(자기상관), Jarque–Bera(정규성) 검정. 차분 초기값 구간은 제외."""
     from statsmodels.stats.diagnostic import acorr_ljungbox
     from scipy import stats

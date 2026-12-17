@@ -134,8 +134,8 @@ def fit_var(W_train: pd.DataFrame, p: int, X_train: pd.DataFrame | None = None, 
 
 
 def var_rolling_forecast(res, Z_full: pd.DataFrame, eval_index: pd.DatetimeIndex, kind: str = "level",
-                         X_full: pd.DataFrame | None = None, horizon: int = nt.HORIZON,
-                         step: int = nt.STEP, alpha: float | None = None):
+                         X_full: pd.DataFrame | None = None, horizon: int = nt.DAILY_HORIZON,
+                         step: int = nt.DAILY_STEP, alpha: float | None = None):
     """학습 파라미터를 고정한 VAR 로 eval_index 구간을 h일 앞 롤링 예측한다.
 
     원점 t 마다 t 까지의 '실제' 값만 써서 다음 horizon 일을 예측하고 step 일 이동한다.
@@ -331,7 +331,7 @@ def _es_known(res, z):
 
 
 def es_rolling_forecast(res, z_full: pd.Series, eval_index: pd.DatetimeIndex,
-                        horizon: int = nt.HORIZON, step: int = nt.STEP) -> pd.Series:
+                        horizon: int = nt.DAILY_HORIZON, step: int = nt.DAILY_STEP) -> pd.Series:
     """지수평활 롤링 예측. 원점마다 '원점까지의 실제값' 만으로 상태를 갱신하고 h일 예측.
 
     파라미터(평활계수, 초기상태)는 학습 구간 추정값으로 고정한다.
@@ -358,7 +358,7 @@ def es_rolling_forecast(res, z_full: pd.Series, eval_index: pd.DatetimeIndex,
 # 6. 평가 도우미
 # ---------------------------------------------------------------------------
 def metrics_table(Y_true: pd.DataFrame, Y_pred: pd.DataFrame, Y_train: pd.DataFrame,
-                  model: str, m: int = nt.SEASON) -> pd.DataFrame:
+                  model: str, m: int = nt.DAILY_SEASON) -> pd.DataFrame:
     """질환별 nt.metrics 를 한 표로. 행 = (모형, 질환)."""
     rows = []
     for c in Y_true.columns:
