@@ -1,11 +1,14 @@
 """5차 팀프로젝트 다변량·지수평활 모듈 (VAR, VARMA, VARMAX, SES, HWES).
 
-공통 모듈 `nhis_ts` 의 분할(SPLIT), 지표(metrics), 외생변수(make_exog) 를 그대로 쓰고,
-네 질환을 한꺼번에 다루는 다변량 모형과 지수평활 모형에 필요한 함수만 더한다.
+공통 모듈 `nhis_ts` 의 분할(SPLIT), 지표(metrics), 월별 집계(to_monthly), 외생변수(make_exog_monthly) 를
+그대로 쓰고, 네 질환을 한꺼번에 다루는 다변량 모형과 지수평활 모형에 필요한 함수만 더한다.
 
-- 일별: VAR / VARX(=외생변수 포함 VAR, OLS), SES, HWES → 팀 공통 7일 롤링 예측, 일별 MASE
-- 주별: VARMA / VARMAX (상태공간 MLE). 일별 4변량 VARMA 는 상태 차원이 커서 느리고
-        식별 문제가 심해 월~일 주 합계로 집계해 적합한다. 일별 모형도 같은 주 단위로 합산해 비교한다.
+- 팀 공통 기준(월별): 월 합계, 학습 2014-01~2020-08 / 검증 2020-09~2022-08 / 테스트 2022-09~2024-08,
+  원점에서 24개월을 한 번에 예측, 기준 = 전년 같은 달 반복, 주 지표 MASE(m=12).
+- VAR / VARX(OLS), VARMA / VARMAX(상태공간 MLE), SES / HWES 를 같은 함수(var_rolling_forecast,
+  statespace_rolling_forecast, fit_es) 로 예측한다. step=horizon 이면 롤링 없이 한 번에 예측한다.
+- 차분 종류 DIFF_KINDS: level, d1, D7(일별 계절), D12(월별 계절). 예측 후 원래 척도로 되돌린다.
+- 일별·주별 함수(make_daily_exog, to_weekly 등)와 기본값(nt.DAILY_*)은 이전 일별 분석과의 호환을 위해 남겨 둔다.
 
 주의: *_phase_eda 열은 EDA 전용이다. 이 모듈의 외생변수 함수는 이 열을 쓰지 않는다.
 """
@@ -19,7 +22,7 @@ import pandas as pd
 import nhis_ts as nt
 
 WEEK_RULE = "W-SUN"          # 월요일~일요일 한 주, 날짜 라벨은 일요일
-DIFF_KINDS = ("level", "d1", "D7")
+DIFF_KINDS = ("level", "d1", "D7", "D12")   # D<s>: 계절 차분 (일별 s=7, 월별 s=12)
 
 
 # ---------------------------------------------------------------------------
@@ -97,25 +100,36 @@ def week_aligned_index(day_index: pd.DatetimeIndex) -> pd.DatetimeIndex:
 # ---------------------------------------------------------------------------
 # 2. 차분과 역변환
 # ---------------------------------------------------------------------------
+def _seasonal_lag(kind: str) -> int:
+    """'D7' → 7, 'D12' → 12. 그 밖의 kind 는 0."""
+    return int(kind[1:]) if kind.startswith("D") and kind[1:].isdigit() else 0
+
+
 def transform(Z: pd.DataFrame, kind: str) -> pd.DataFrame:
-    """level(그대로), d1(1차 차분), D7(계절 차분 7일)."""
+    """level(그대로), d1(1차 차분), D7·D12(계절 차분 7일·12개월)."""
+    if kind not in DIFF_KINDS:
+        raise ValueError(f"kind 는 {DIFF_KINDS} 중 하나: {kind!r}")
     if kind == "level":
         return Z.copy()
     if kind == "d1":
         return Z.diff()
-    if kind == "D7":
-        return Z.diff(7)
-    raise ValueError(f"kind 는 {DIFF_KINDS} 중 하나: {kind!r}")
+    return Z.diff(_seasonal_lag(kind))
 
 
 def _invert(path_w: np.ndarray, hist_z: np.ndarray, kind: str) -> np.ndarray:
-    """차분 척도 예측 경로(h×k)를 원 척도(h×k)로 되돌린다. hist_z 는 원점까지의 실제값."""
+    """차분 척도 예측 경로(h×k)를 원 척도(h×k)로 되돌린다. hist_z 는 원점까지의 실제값.
+
+    계절 차분 D<s> 에서 h > s 이면 s 기간 전 값이 이미 예측값이므로 앞에서 만든 예측을 이어 쓴다.
+    """
     if kind == "level":
         return path_w
-    buf = list(hist_z[-7:]) if kind == "D7" else [hist_z[-1]]
+    lag = _seasonal_lag(kind) or 1
+    if len(hist_z) < lag:
+        raise ValueError(f"역변환에 필요한 과거 {lag}개 값이 부족함")
+    buf = list(hist_z[-lag:])
     out = []
     for w in path_w:
-        z = (buf[-7] if kind == "D7" else buf[-1]) + w
+        z = buf[-lag] + w
         buf.append(z)
         out.append(z)
     return np.asarray(out)
@@ -140,7 +154,7 @@ def var_rolling_forecast(res, Z_full: pd.DataFrame, eval_index: pd.DatetimeIndex
 
     원점 t 마다 t 까지의 '실제' 값만 써서 다음 horizon 일을 예측하고 step 일 이동한다.
     반환: {"pred": DataFrame, "lower": ..., "upper": ...} (모델 척도, 예: log1p)
-    구간은 level 과 D7(horizon<=7) 에서만 정확히 계산된다. d1 은 NaN.
+    구간은 level 과 계절 차분(horizon ≤ s) 에서만 정확히 계산된다. 그 밖(d1, h > s)은 NaN.
     시간 복잡도: 원점 R=n/step 개 × O(h·p·k²) → O(n·p·k²/step·h)
     """
     pos = Z_full.index.get_indexer(eval_index)
@@ -163,10 +177,14 @@ def var_rolling_forecast(res, Z_full: pd.DataFrame, eval_index: pd.DatetimeIndex
             path, lo, hi = res.forecast_interval(hist_w, steps=e - s, alpha=alpha, exog_future=xf)
         hist_z = Z_full.iloc[:t].values
         z_path = _invert(path, hist_z, kind)
-        if kind == "level" or (kind == "D7" and e - s <= 7):
-            z_lo, z_hi = _invert(lo, hist_z, kind), _invert(hi, hist_z, kind)
-        else:
-            z_lo = z_hi = np.full_like(path, np.nan)
+        lag = _seasonal_lag(kind)
+        z_lo, z_hi = np.full_like(path, np.nan), np.full_like(path, np.nan)
+        if kind == "level":
+            z_lo, z_hi = lo, hi
+        elif lag:                                   # s 기간 이내만 정확 (그 뒤는 예측값을 더하므로 구간이 아님)
+            n_ok = min(lag, e - s)
+            z_lo[:n_ok] = _invert(lo[:n_ok], hist_z, kind)
+            z_hi[:n_ok] = _invert(hi[:n_ok], hist_z, kind)
         keep = min(step, e - s)
         idx = Z_full.index[t:t + keep]
         preds.append(pd.DataFrame(z_path[:keep], index=idx, columns=cols))
@@ -216,13 +234,16 @@ def _try_fit(model, **kw):
 
 
 def fit_varmax(S_train: pd.DataFrame, order: tuple, X_train: pd.DataFrame | None = None,
-               trend: str = "c", maxiter: int = 1000, start_params=None):
+               trend: str = "c", maxiter: int = 1000, start_params=None, ma_warm_start: bool = True):
     """VARMAX MLE 를 여러 최적화 경로로 시도하고 가장 좋은 해를 고른다.
 
     시도 순서 (수치 오류가 나면 그 시도만 건너뛴다)
       1) L-BFGS (start_params 가 있으면 거기서, 없으면 statsmodels 기본 시작값)
       2) 1) 이 수렴 판정을 못 받았으면 그 해에서 Powell
       3) 1)·2) 가 모두 수치 오류였으면 Powell 을 기본 시작값에서, 이어서 Nelder–Mead
+      4) MA 항이 있고(q>0) ma_warm_start 이면, 같은 p 의 VARMAX(p,0) 해에 MA 계수 0 을 붙인
+         시작값에서 L-BFGS(필요하면 Powell) 를 한 번 더 시도한다 (다봉 우도에서 버전별로
+         다른 국소해에 빠지는 것을 줄이기 위함)
     반환: (결과, 수렴여부, 사용한 최적화 방법). 모든 시도가 실패하면 VarmaxFitError.
 
     VARMA 계열은 식별 문제 때문에 우도 곡면이 평평해 수렴 판정이 자주 실패하고,
@@ -247,12 +268,38 @@ def fit_varmax(S_train: pd.DataFrame, order: tuple, X_train: pd.DataFrame | None
                 tried.append((meth, r))
                 if r is not None and r.mle_retvals.get("converged", False):
                     break
+        if ma_warm_start and order[1] > 0 and start_params is None:
+            sp = _ma_warm_start(model, S_train, order, X_train, trend, maxiter)
+            if sp is not None:
+                r = _try_fit(model, start_params=sp, maxiter=maxiter)
+                tag = "warm"
+                if r is not None and not r.mle_retvals.get("converged", False):
+                    r2 = _try_fit(model, start_params=r.params, method="powell", maxiter=maxiter * 5)
+                    if r2 is not None and r2.llf >= r.llf:
+                        r, tag = r2, "warm→powell"
+                tried.append((tag, r))
         ok = [(m, r) for m, r in tried if r is not None]
         if not ok:
             raise VarmaxFitError(f"VARMAX{order} 의 모든 최적화 시도가 수치 오류로 실패")
         # 수렴한 해를 먼저, 그 안에서 로그우도가 큰 해
         method, best = max(ok, key=lambda t: (bool(t[1].mle_retvals.get("converged", False)), t[1].llf))
     return best, bool(best.mle_retvals.get("converged", False)), method
+
+
+def _ma_warm_start(model, S_train, order, X_train, trend, maxiter):
+    """VARMAX(p,0) 해를 이름으로 옮기고 MA 계수는 0 으로 둔 시작값. 실패하면 None."""
+    try:
+        base, _, _ = fit_varmax(S_train, (order[0], 0), X_train, trend=trend, maxiter=maxiter,
+                                ma_warm_start=False)
+    except VarmaxFitError:
+        return None
+    sp = pd.Series(np.asarray(model.start_params, dtype=float), index=model.param_names)
+    for name in sp.index:
+        if name in base.params.index:
+            sp[name] = base.params[name]
+        elif name.startswith("L") and ".e(" in name:
+            sp[name] = 0.0
+    return sp.values
 
 
 def statespace_rolling_forecast(res, S_eval: pd.DataFrame, X_eval: pd.DataFrame | None = None,
@@ -264,8 +311,8 @@ def statespace_rolling_forecast(res, S_eval: pd.DataFrame, X_eval: pd.DataFrame 
     시간 복잡도: 원점 R 개 × O(k_state²) 필터 갱신 → O(R·k_state²)
     """
     last = pd.Timestamp(res.model.data.row_labels[-1])
-    gap = S_eval.index[0] - last
-    if len(S_eval) > 1 and gap != S_eval.index[1] - S_eval.index[0]:
+    freq = S_eval.index.freq or (pd.infer_freq(S_eval.index) if len(S_eval) >= 3 else None)
+    if freq is not None and last + pd.tseries.frequencies.to_offset(freq) != S_eval.index[0]:
         raise ValueError("S_eval 이 학습 구간 바로 다음 시점부터 시작하지 않음")
     preds, lows, ups = [], [], []
     cur, n = res, len(S_eval)
@@ -293,9 +340,11 @@ def statespace_rolling_forecast(res, S_eval: pd.DataFrame, X_eval: pd.DataFrame 
 # ---------------------------------------------------------------------------
 # 5. SES / HWES 롤링 예측
 # ---------------------------------------------------------------------------
-def fit_es(z_train: pd.Series, kind: str, seasonal_periods: int = 7, damped: bool = True):
+def fit_es(z_train: pd.Series, kind: str, seasonal_periods: int = 7, damped: bool = True,
+           trend: bool = True):
     """kind='SES'  : 단순 지수평활 (수준만)
-       kind='HWES' : Holt-Winters 가법 (감쇠 추세 + 가법 계절, 기본 주기 7)
+       kind='HWES' : Holt-Winters 가법 (감쇠 추세 + 가법 계절, 기본 주기 7, 월별은 12)
+                     trend=False 면 추세 없이 수준 + 계절만
     log1p 척도에서 가법 계절 = 원 척도에서 승법 계절."""
     from statsmodels.tsa.holtwinters import ExponentialSmoothing, SimpleExpSmoothing
 
@@ -304,7 +353,8 @@ def fit_es(z_train: pd.Series, kind: str, seasonal_periods: int = 7, damped: boo
         if kind == "SES":
             return SimpleExpSmoothing(z_train, initialization_method="estimated").fit()
         if kind == "HWES":
-            return ExponentialSmoothing(z_train, trend="add", damped_trend=damped, seasonal="add",
+            return ExponentialSmoothing(z_train, trend="add" if trend else None,
+                                        damped_trend=damped and trend, seasonal="add",
                                         seasonal_periods=seasonal_periods,
                                         initialization_method="estimated").fit()
     raise ValueError("kind 는 'SES' 또는 'HWES'")
@@ -357,9 +407,20 @@ def es_rolling_forecast(res, z_full: pd.Series, eval_index: pd.DatetimeIndex,
 # ---------------------------------------------------------------------------
 # 6. 평가 도우미
 # ---------------------------------------------------------------------------
+def drop_constant_cols(X_fit: pd.DataFrame | None, *others):
+    """적합 구간에서 값이 변하지 않는 외생변수 열을 뺀다 (예: 2019년 원점 학습 구간의 covid=0).
+
+    상수 열은 절편과 완전 공선이라 OLS·MLE 추정이 불가능하다. 같은 열을 others 에서도 뺀다.
+    """
+    if X_fit is None:
+        return (None, *[None for _ in others])
+    keep = X_fit.columns[X_fit.nunique() > 1]
+    return (X_fit[keep], *[o[keep] if o is not None else None for o in others])
+
+
 def metrics_table(Y_true: pd.DataFrame, Y_pred: pd.DataFrame, Y_train: pd.DataFrame,
                   model: str, m: int = nt.DAILY_SEASON) -> pd.DataFrame:
-    """질환별 nt.metrics 를 한 표로. 행 = (모형, 질환)."""
+    """질환별 nt.metrics 를 한 표로. 행 = (모형, 질환). 월별은 m=nt.SEASON(12) 을 넘긴다."""
     rows = []
     for c in Y_true.columns:
         d = nt.metrics(Y_true[c], Y_pred[c], Y_train[c], m=m)

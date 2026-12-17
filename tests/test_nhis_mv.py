@@ -20,19 +20,20 @@ def _panel(n=400, seed=0):
     return Z
 
 
-@pytest.mark.parametrize("kind", ["d1", "D7"])
+@pytest.mark.parametrize("kind", ["d1", "D7", "D12"])
 def test_invert_recovers_actuals(kind):
     """실제 차분값을 역변환하면 실제 수준이 그대로 나와야 한다."""
     Z = _panel()
     W = mv.transform(Z, kind).values
     t = 200
-    got = mv._invert(W[t:t + 7], Z.values[:t], kind)
-    np.testing.assert_allclose(got, Z.values[t:t + 7])
+    h = 24                                # 계절 주기보다 긴 경로: 예측값을 이어 쓰는 경우까지 확인
+    got = mv._invert(W[t:t + h], Z.values[:t], kind)
+    np.testing.assert_allclose(got, Z.values[t:t + h])
 
 
 def test_transform_rejects_unknown():
     with pytest.raises(ValueError):
-        mv.transform(_panel(), "D12")
+        mv.transform(_panel(), "D5")
 
 
 @pytest.mark.parametrize("kind", ["level", "D7"])
@@ -115,7 +116,7 @@ def test_mv_notebook_has_no_outputs():
 
 @pytest.mark.slow
 def test_mv_notebook_runs_end_to_end(fake_csv, tmp_path, monkeypatch):
-    """합성 데이터로 다변량 노트북 전체 실행 (주별 VARMA 는 시간 때문에 끔, 약 1~2분)."""
+    """합성 데이터로 다변량 노트북 전체 실행 (월별 기준, VARMA 는 시간 때문에 끔, 약 1분)."""
     import nbformat
     from nbclient import NotebookClient
 
@@ -128,8 +129,9 @@ def test_mv_notebook_runs_end_to_end(fake_csv, tmp_path, monkeypatch):
     NotebookClient(nb, timeout=1200, kernel_name="python3",
                    resources={"metadata": {"path": os.path.dirname(MV_NOTEBOOK)}}).execute()
     out = tmp_path / "multivariate"
-    expected = {"07_stationarity_daily.csv", "08_var_order.csv", "09_granger.csv", "10_johansen.csv",
-                "15_valid_daily.csv", "17_test_daily.csv", "18_test_weekly.csv", "summary.csv"}
+    expected = {"05_split.csv", "06_stationarity.csv", "07_var_order.csv", "08_granger.csv", "09_johansen.csv",
+                "11_valid.csv", "12_rolling_origin_cv.csv", "13_selected.csv", "15_test.csv",
+                "16_test_by_horizon.csv", "18_residual_lb.csv", "summary.csv"}
     assert expected <= set(os.listdir(out))
     summary = pd.read_csv(out / "summary.csv", encoding="utf-8-sig")
     assert set(summary["질환"]) == {"감기", "눈병", "천식", "피부염"} and (summary["테스트 MASE"] > 0).all()
@@ -173,3 +175,19 @@ def test_fit_varmax_raises_clear_error_when_all_fail(monkeypatch):
     _patch_fit(monkeypatch, {"lbfgs", "powell", "nm"})
     with pytest.raises(mv.VarmaxFitError):
         mv.fit_varmax(_small_weekly(), (1, 0), maxiter=50)
+
+
+def test_drop_constant_cols():
+    X = pd.DataFrame({"a": [0.0, 0.0, 0.0], "b": [1.0, 2.0, 3.0]})
+    Xf, Xo = mv.drop_constant_cols(X, X.copy())
+    assert list(Xf.columns) == ["b"] and list(Xo.columns) == ["b"]
+    assert mv.drop_constant_cols(None, None) == (None, None)
+
+
+def test_varmax_ma_warm_start_not_worse():
+    """MA 항이 있으면 VARMAX(p,0) 해에서 다시 시작해 본다 → 로그우도가 기본 시작값만 쓸 때보다 나쁘지 않다."""
+    S = _small_weekly(100)
+    plain, _, _ = mv.fit_varmax(S, (1, 1), ma_warm_start=False, maxiter=200)
+    warm, _, meth = mv.fit_varmax(S, (1, 1), maxiter=200)
+    assert warm.llf >= plain.llf - 1e-6
+    assert meth in {"lbfgs", "lbfgs→powell", "warm", "warm→powell"}
