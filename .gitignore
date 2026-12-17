@@ -8,3 +8,7 @@ __pycache__/
 !tests/*.csv
 results/*
 !results/.gitkeep
+*.pem
+id_rsa*
+*.key
+.venv/

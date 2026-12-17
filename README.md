@@ -7,11 +7,20 @@
 ## 폴더 구성
 
 ```
-├── notebooks/00_template.ipynb   # 공통 분석 템플릿 (DISEASE 한 줄만 바꿔서 사용)
-├── src/nhis_ts.py                # 공통 상수·함수 (분할, 외생변수, 지표, 롤링 예측, 검정)
-├── tests/test_nhis_ts.py         # 공통 모듈 단위 테스트 (합성 데이터, pytest)
-├── results/<slug>/               # 실행 시 자동 생성되는 표·그림 (저장소에는 올리지 않음)
-└── requirements.txt
+project_Python_timeserise/
+├── notebooks/00_template.ipynb   # 공통 분석 템플릿 (DISEASE 한 줄만 바꿔서 사용, 실행 결과 없이 보관)
+├── src/
+│   ├── nhis_ts.py                # 공통 상수·함수 (검증, 분할, 외생변수, 지표, 롤링 예측, 검정, 저장)
+│   └── synthetic.py              # 테스트용 합성 데이터 (실제 테이블과 같은 24열)
+├── scripts/
+│   ├── run_notebook.py           # 템플릿을 질환별로 처음부터 끝까지 실행
+│   └── make_synthetic_data.py    # 합성 데이터 CSV 생성
+├── tests/                        # pytest (단위 테스트 + 노트북 전체 실행 스모크 테스트)
+├── docs/report_template.md       # 질환별 보고서 작성 양식 (4차 형식)
+├── results/<slug>/               # 실행 시 자동 생성 (저장소에는 올리지 않음)
+├── requirements.txt              # 최소 버전 / requirements-lock.txt: 검증한 정확한 버전
+├── Dockerfile, Makefile, pyproject.toml, .github/workflows/tests.yml
+└── SECURITY.md                   # 공개 저장소 보안 규칙
 ```
 
 | 질환 | DISEASE | 대상 열 | EDA 전용 구간 열 | 결과 폴더 |
@@ -21,21 +30,42 @@
 | 천식 | `"천식"` | `천식진료건수` | `asthma_phase_eda` | `results/asthma` |
 | 피부염 | `"피부염"` | `피부염진료건수` | `dermatitis_phase_eda` | `results/dermatitis` |
 
-## 시작하기 (공용 GCP 서버 Jupyter)
+## 공용 서버에서 시작하기
+
+공용 Jupyter 커널은 **외부망이 막혀 있어** 노트북 안에서 `git clone`·`pip install` 이 안 된다.
+SSH 셸에서 저장소를 받은 뒤 Jupyter 작업 폴더로 복사한다. `<본인계정>` 은 서버 로그인 계정명이다.
 
 ```bash
+# 1) SSH 로 서버 접속 후, 내 홈에 저장소 받기
 cd ~
 git clone https://github.com/Jaesoon546/project_Python_timeserise.git
-cd project_Python_timeserise
-cp notebooks/00_template.ipynb notebooks/cold_analysis.ipynb   # 본인 질환 slug 로
+
+# 2) Jupyter 작업 폴더로 복사하고 소유자를 커널 계정(p3-room)으로 변경
+sudo cp -r ~/project_Python_timeserise /var/lib/p3-room/work/<본인계정>/
+sudo chown -R p3-room:p3-room /var/lib/p3-room/work/<본인계정>/project_Python_timeserise
 ```
 
-1. `notebooks/<slug>_analysis.ipynb` 를 열고 **0. 설정** 셀의 `DISEASE` 를 본인 질환으로 바꾼다.
-2. 위에서부터 실행한다. 데이터는 `%run /usr/local/share/p3/nhis.py` → `load_nhis()` 로 자동으로 읽는다.
-3. ✍️ 표시 칸에 해석을 직접 쓴다. 차분(6장 `D_SEASONAL`, `D_REGULAR`)과 후보 목록(7장 `CANDIDATES`)은 본인 분석 결과에 맞게 고친다.
-4. 서버 밖(로컬, Colab)에서는 `LOCAL_CSV = "NHIS_national_ready.csv"` 처럼 경로를 지정한다. CSV 는 저장소에 올리지 않는다.
+3. Jupyter 에서 `project_Python_timeserise/notebooks/00_template.ipynb` 를 열어
+   **다른 이름으로 저장**: `<slug>_analysis.ipynb` (예: `cold_analysis.ipynb`). 템플릿 원본은 고치지 않는다.
+4. **0. 설정** 셀의 `DISEASE` 를 본인 질환으로 바꾸고 위에서부터 실행한다.
+   데이터는 `%run /usr/local/share/p3/nhis.py` → `load_nhis()` 로 자동으로 읽는다.
+   0장의 `check_environment()` 표에서 통과가 아닌 라이브러리가 있으면 팀장에게 설치를 요청한다.
+5. ✍️ 칸에 해석을 직접 쓴다. 차분(6장 `D_SEASONAL`, `D_REGULAR`)과 후보 목록(7장 `CANDIDATES`)은 본인 분석에 맞게 고친다.
 
-라이브러리가 없으면 `pip install --user -r requirements.txt`. 그래프 한글이 깨지면 팀장에게 `fonts-nanum` 설치를 요청한다.
+**공통 코드가 갱신됐을 때** (본인 노트북은 덮어쓰지 않도록 공통 파일만 복사)
+
+```bash
+cd ~/project_Python_timeserise && git pull
+W=/var/lib/p3-room/work/<본인계정>/project_Python_timeserise
+sudo cp -r src scripts tests README.md "$W"/
+sudo cp notebooks/00_template.ipynb "$W"/notebooks/
+sudo chown -R p3-room:p3-room "$W"
+```
+
+그다음 Jupyter 에서 **Kernel → Restart** 후 다시 실행한다
+(템플릿 0장은 `importlib.reload` 로 최신 모듈을 다시 읽지만, 재시작이 가장 확실하다).
+
+**서버 밖(로컬·Colab)** 에서는 `LOCAL_CSV = "NHIS_national_ready.csv"` 처럼 경로를 지정한다. CSV 는 저장소에 올리지 않는다.
 
 ## 템플릿 구성
 
@@ -84,14 +114,24 @@ summary.sort_values("테스트 MASE")
 
 결과 파일 이름은 모두 같다: `01_trend.png` … `14_residual_diag.png`, `09_valid_compare.csv`, `10_test_metrics.csv`, `summary.csv`.
 
-## 테스트
+## 재현과 테스트
 
 ```bash
-python -m pytest -q tests
+pip install -r requirements.txt          # 또는 정확한 버전: requirements-lock.txt
+make test                                 # 빠른 단위 테스트 (python -m pytest -q -m "not slow")
+make test-all                             # 합성 데이터로 템플릿 전체 실행까지 (약 1분)
+make run DISEASE=감기 CSV=NHIS_national_ready.csv   # 실제 데이터로 템플릿 일괄 실행
+docker build -t nhis-ts . && docker run --rm nhis-ts   # 컨테이너에서 전체 테스트
 ```
+
+- 테스트는 실제 데이터 없이 `src/synthetic.py` 의 합성 데이터(같은 24열 구조)로 돈다.
+- 검증 범위: 날짜 자료형(문자열·date·datetime64[s/ms/ns]·타임존), 결측·음수·중복·누락 거부, 분할 겹침, 누수 변수 차단,
+  지표 계산값, 롤링 예측 날짜·예측구간, 잔차 검정, 후보 비교 예외, 스크립트 입력 오류, 템플릿 전체 실행.
+- GitHub Actions 가 push 마다 Python 3.10 + pandas 2.2(서버와 같은 계열)와 Python 3.13 + 고정 버전 두 환경에서 실행한다.
+- 모형 적합은 결정적(난수 없음)이라 같은 데이터·같은 버전이면 같은 결과가 나온다.
 
 ## 주의
 
 - 진료건수는 진료 '건수'이므로 환자 수나 발생률로 해석하지 않는다.
 - 2024년은 8월까지이므로 연도 비교는 1~8월로 맞춘다.
-- 서버 접속 정보(`~/.dbenv`, 비밀번호, 키)와 데이터 CSV 는 이 공개 저장소에 올리지 않는다.
+- 서버 접속 정보(`~/.dbenv`, 비밀번호, 키)와 데이터 CSV 는 이 공개 저장소에 올리지 않는다. 자세한 규칙은 [SECURITY.md](SECURITY.md).
