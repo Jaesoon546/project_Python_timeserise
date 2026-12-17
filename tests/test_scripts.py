@@ -43,7 +43,7 @@ def test_template_runs_end_to_end(fake_csv, tmp_path):
     """합성 데이터로 템플릿 전체 실행 → 결과 파일이 모두 생기는지 확인 (약 1~2분)."""
     out = rn.run("눈병", csv=fake_csv, results=str(tmp_path))
     files = set(os.listdir(tmp_path / "eye"))
-    expected = {"01_trend.png", "07_stationarity.csv", "09_valid_compare.csv", "09a_fourier_k.csv",
+    expected = {"01_trend.png", "07_stationarity.csv", "09_valid_compare.csv", "09a_seasonal_terms.csv", "09b_rolling_origin_cv.csv",
                 "10_test_metrics.csv", "10a_test_by_horizon.csv",
                 "13_residual_tests.csv", "14_residual_diag.png", "summary.csv", os.path.basename(out)}
     assert expected <= files

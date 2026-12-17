@@ -4,56 +4,59 @@
 > 반올림 자릿수(건수는 정수, 비율·p값은 소수 넷째 자리)를 통일한다.
 
 ## 기호
-- n: 관측 일수 (학습 3,165 / 검증 365 / 테스트 366)
-- h: 한 번에 예측하는 일수 (7), R: 롤링 원점 수 (n_eval / 7)
-- L: ACF·PACF 최대 시차 (56), K: 후보 모형 수, I: 우도 최적화 반복 상한, k: 상태공간 차원
+- N: 원자료 일수 (3,896), n: 월 수 (학습 80 / 검증 24 / 테스트 24, 전체 128)
+- h: 한 번에 예측하는 개월 수 (24), R: 롤링 원점 검증 원점 수 (3)
+- L: ACF·PACF 최대 시차 (36), K: 후보 모형 수, I: 우도 최적화 반복 상한, k: 상태공간 차원, p: 음이항 설계행렬 열 수
 
 ## 알고리즘 설계 (문제별 방법 · 시간 복잡도 · 공간 복잡도)
 
 | 문제 | 방법 | 시간 | 공간 |
 |---|---|---|---|
-| 1. 로딩·검증 | 날짜 정규화 후 전체 달력과 차집합 비교, 결측·음수 마스크 | O(n log n) | O(n) |
-| 2. EDA | groupby 집계, 앞뒤 주 같은 요일 대비 공휴일 비율 | O(n) | O(n) |
-| 3. 분해 | MSTL(7, 365) LOESS 반복 | O(n·w·iter) | O(n) |
+| 1. 로딩·검증·집계 | 날짜 정규화 후 전체 달력과 차집합 비교, 결측·음수 마스크, 월별 resample 합계 | O(N log N) | O(N) |
+| 2. EDA | groupby 집계, 앞뒤 주 같은 요일 대비 공휴일 비율, 같은 달 기준 진료일수 회귀 | O(N) | O(N) |
+| 3. 분해 | STL(주기 12) LOESS 반복 | O(n·w·iter) | O(n) |
 | 4. 분할 | 날짜 구간 슬라이싱 | O(n) | O(n) |
 | 5. 정상성 | ADF(자동 시차 p) · KPSS | O(n·p³) / O(n) | O(n·p) |
 | 6. ACF·PACF | FFT 자기상관, Yule–Walker | O(n log n) / O(nL + L³) | O(n + L²) |
-| 7. 후보 비교 | SARIMAX 최대우도 + 검증 7일 롤링 | O(K·I·n·k²) | O(n·k² + K) |
-| 8. 최종 평가 | 재적합 후 테스트 7일 롤링, 지표 계산 | O(I·n·k² + n_test·k²) | O(n·k²) |
+| 7. 후보 비교 | 계절 표현 선택, SARIMAX 최대우도 + 검증 24개월 예측, 음이항 IRLS, 롤링 원점 3회 | O(R·K·I·n·k² + I·n·p²) | O(n·k² + n·p) |
+| 8. 최종 평가 | 재적합 후 테스트 24개월 한 번에 예측, 기간별 지표 | O(I·n·k² + h·k²) | O(n·k²) |
 | 9. 잔차 진단 | Ljung–Box, Jarque–Bera | O(n·L) | O(n) |
 
 ## 사용 함수
-- `nt.prepare`, `nt.validate`, `nt.split`, `nt.make_exog`, `nt.stationarity_table`, `nt.compare_candidates`,
-  `nt.fit_sarimax`, `nt.rolling_forecast`, `nt.metrics`, `nt.seasonal_naive`, `nt.residual_tests`, `nt.save_table`
+- `nt.prepare`, `nt.validate`, `nt.to_monthly`, `nt.split`, `nt.make_exog_monthly`, `nt.stationarity_table`,
+  `nt.select_fourier_k`, `nt.compare_candidates`, `nt.rolling_origin_cv`, `nt.fit_sarimax`, `nt.fit_negbin`,
+  `nt.rolling_forecast`, `nt.metrics`, `nt.metrics_by_horizon`, `nt.seasonal_naive_origin`, `nt.residual_tests`, `nt.save_table`
 - <본인이 추가로 쓴 함수>
 
 ## 예외 처리 및 검증
-- 1장 예외 테스트: 결측·음수·행 누락 → ValueError 확인 <결과>
+- 1장 예외 테스트: 결측·음수·행 누락·불완전한 달 → ValueError 확인 <결과>
+- 롤링 원점 검증의 예측이 테스트 구간과 겹치면 ValueError
 - 분할 겹침·누락 검사, 누수 변수(`*_phase_eda`) 차단 assert
 - 수렴하지 않은 후보: <있음/없음, 처리 방법>
 - 예측 날짜와 실제 날짜 일치 assert, RMSE² = MSE 대조
 
 ## 결과 해석
 ### 문제 2) 계절성·요일·공휴일
-<연간 정점 월, 요일 패턴, 평일 공휴일 진료 비율 중앙값, 명절별 차이>
+<연간 정점 월·분기, 요일 패턴, 평일 공휴일 진료 비율 중앙값, 진료일수 1일당 월 합계 변화>
 ### 문제 3) 분해
-<주간·연간 계절성 강도 비교>
+<계절성·추세 강도, 분기별 계절 성분>
 ### 문제 5) 정상성과 차분
 <원본·차분별 ADF·KPSS p값, 선택한 d·D 와 근거>
 ### 문제 6) 차수 식별
 <ACF·PACF 절단 시차, 후보 차수>
 ### 문제 7) 모형 비교 (검증)
-<검증 MASE 표, 선택 모형과 근거, 기준 대비 개선>
+<계절 표현(분기 더미/푸리에 K) 선택, 검증 MASE 표, 롤링 원점 평균 MASE 와 비교, 선택 모형과 근거, 기준 대비 개선>
 ### 문제 8) 테스트 성능
 | 모형 | MAE | RMSE | WAPE(%) | MASE | 95% 포함률 |
 |---|---|---|---|---|---|
 | <선택 모형> | | | | | |
-| 전주 같은 요일 | | | | | |
+| 음이항 회귀 | | | | | - |
+| 전년 같은 달 (기준) | | | | | - |
 
-<오차가 큰 날과 이유>
+<1~12개월 vs 13~24개월 MASE, 오차가 큰 분기와 이유>
 ### 문제 9) 잔차 진단
-<Ljung–Box lag 7·14·28 p값, 남은 패턴 해석>
+<Ljung–Box lag 12·24 p값, 남은 패턴 해석>
 
 ## 한계와 개선점
-- 한계: <예: 테스트 1년 단일 평가, 기상·미세먼지·유행 정보 없음, 구조 변화 직후 학습 자료 부족, 잔차 자기상관>
-- 개선: <예: 롤링 원점 다변화, 외생변수 추가, 구간별 재추정, 다른 모형과 비교>
+- 한계: <예: 검증 구간이 방역기간과 겹침, 학습 80개월로 짧음, 테스트 원점 1회, 기상·대기오염 정보 없음(참고논문 8편 중 6편이 사용), 잔차 자기상관>
+- 개선: <예: 롤링 원점 추가, 기상·대기 외생변수(예보값) 추가, 구간별 재추정, 다른 모형과 비교>
