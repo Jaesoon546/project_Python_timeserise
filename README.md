@@ -166,3 +166,15 @@ docker build -t nhis-ts . && docker run --rm nhis-ts   # 컨테이너에서 전�
 - 진료건수는 진료 '건수'이므로 환자 수나 발생률로 해석하지 않는다.
 - 2024년은 8월까지이므로 연도 비교는 1~8월로 맞춘다.
 - 서버 접속 정보(`~/.dbenv`, 비밀번호, 키)와 데이터 CSV 는 이 공개 저장소에 올리지 않는다. 자세한 규칙은 [SECURITY.md](SECURITY.md).
+
+
+## VAR 추가 검정 실행 (2026-12-18)
+
+공용 Jupyter에서 [11_var_review.ipynb](notebooks/11_var_review.ipynb)를 연 뒤 커널을 재시작하고 전체 셀을 실행한다. 10번을 먼저 실행할 필요가 없다. 공용 서버는 nhis.py를 사용한다. 개인 실행은 NHIS_CSV 환경변수 또는 LOCAL_CSV에 CSV 절대경로를 지정한다. 새 의존성은 없다.
+
+- [10번](notebooks/10_var_varmax_es.ipynb)은 기존 모형 비교와 테스트 기록에 사용한다. BIC 후보는 롤링 원점마다 차수를 다시 구한다. 12_rolling_origin_cv.csv의 lag가 실제 사용 차수다.
+- [11번](notebooks/11_var_review.ipynb)은 2014.01~2022.08만 사용한다. 2018·2019·2020년 8월마다 24개월을 한 번에 예측한다. 결과는 results/var_review/에 표 13개와 그림 2개로 저장하며 기존 summary.csv를 덮어쓰지 않는다.
+- scores는 원점별 MASE, 안정성, 12시차 다변량 잔차 검정, rolling은 세 원점 평균, by_disease는 질환별 오차다. actual은 실제 방역 일정을 사용한 사후 조건부 비교다. hold는 원점 시점 상태 유지, omit은 방역 변수 제외다. 세 경우 모두 실제 비공휴 평일 수에 조건부다.
+- stationarity와 johansen에서 I(1) 근거 및 공적분 순위를 확인한다. 보수적인 실행 기준으로 네 계열 모두 수준 ADF 비기각·KPSS 기각·구조 변화 허용 단위근 검정 비기각, 1차 차분 ADF 기각·KPSS 비기각, 시차 1~5에서 동일한 1~3 순위를 요구한다. 조건이 맞는 원점에서만 VECM을 적합한다. 세 원점 미만이면 평균을 비운다.
+- roots, lb, granger, fevd24, fevd_range, girf로 해석의 제약을 확인한다. 안정성과 잔차 진단을 통과해도 인과관계가 입증되지는 않는다. loss_gap과 paired는 기준 대비 차이다. 두 비중첩 검증창으로 통계적 우월성을 주장할 수 없다.
+- 테스트는 저장소 루트에서 `python -m pytest -q tests/test_var_review.py`로 실행한다. 합성 자료로 평가 기간 격리, 정책 시나리오, FEVD 계산과 입력 오류를 확인한다.
