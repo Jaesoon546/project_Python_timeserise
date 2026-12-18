@@ -49,6 +49,7 @@ STEP = 24          # 원점 이동 간격 = HORIZON → 평가 구간 24개월�
 N_MONTHS = 128     # 2014-01 ~ 2024-08
 # 롤링 원점 교차검증 원점 (검증 영역 2022-08 까지 안에서 24개월씩 예측). 마지막 원점 = 고정 검증 구간
 CV_ORIGINS = ("2018-08-31", "2019-08-31", "2020-08-31")
+COVID_POLICY = "hold"      # 예측 구간 방역 가정: 원점 시점 상태 유지 (12/18 팀 확정). "actual" 은 사후 민감도 분석용
 CLINIC_DAYS_CENTER = 25.0   # 진료일수(월~토 비공휴일) 중심화 값 (12/18 팀 확정)
 MONTHLY_FOURIER_K = 0   # 월별 기본은 분기 더미로 계절성 표현. 푸리에를 쓰려면 1~6
 
@@ -227,7 +228,7 @@ def to_monthly(df_ts: pd.DataFrame) -> pd.DataFrame:
     daily = pd.DataFrame({
         **{c: df_ts[c].astype(float) for c in TARGET_COLS},
         "n_days": 1,
-        "n_clinic_days": ((hol == 0) & (idx.dayofweek != 6)).astype(int),   # 일요일·공휴일 제외, 토요일 포함
+        "n_clinic_days": ((hol == 0) & (idx.day_of_week != 6)).astype(int),   # 일요일·공휴일 제외, 토요일 포함
         "n_workdays": ((hol == 0) & (wkend == 0)).astype(int),
         "n_holiday_weekday": ((hol == 1) & (wkend == 0)).astype(int),
         "covid_days": ((idx >= a) & (idx <= b)).astype(int),
@@ -272,14 +273,34 @@ def make_exog_monthly(dfm: pd.DataFrame, use_covid: bool = True, use_quarter: bo
     return X.astype(float)
 
 
+def policy_exog(x: pd.DataFrame | None, origin, policy: str = COVID_POLICY) -> pd.DataFrame | None:
+    """원점 이후의 방역 더미만 가정에 맞게 바꾼다. 원점까지의 값은 그대로 둔다.
+
+    - hold   : 원점 시점의 방역 상태를 예측 구간 내내 유지 (원점에서 알 수 있는 정보만 사용, 기본)
+    - actual : 실제 방역 일정 (종료일은 원점에서 미래 정보 → 사후 조건부 비교용)
+    - omit   : 방역 열 자체를 뺀다 (학습 구간에서도 빠짐)
+    """
+    if policy not in ("hold", "actual", "omit"):
+        raise ValueError(f"알 수 없는 방역 가정: {policy!r} (hold/actual/omit)")
+    if x is None or "covid" not in x:
+        return x
+    if policy == "omit":
+        return x.drop(columns="covid")
+    out = x.copy()
+    if policy == "hold":
+        out.loc[out.index > origin, "covid"] = x.loc[origin, "covid"]
+    return out
+
+
 def rolling_origin_cv(y: pd.Series, candidates, dfm: pd.DataFrame | None = None,
                       origins=CV_ORIGINS, horizon: int = HORIZON, use_log: bool = True,
-                      exog_kwargs: dict | None = None, m: int = SEASON) -> tuple[pd.DataFrame, pd.DataFrame]:
+                      exog_kwargs: dict | None = None, m: int = SEASON,
+                      policy: str = COVID_POLICY) -> tuple[pd.DataFrame, pd.DataFrame]:
     """확장 창 롤링 원점 교차검증. 원점마다 그 이전 자료로 적합하고 다음 horizon 개월을 예측한다.
 
     고정 검증 구간(2020-09~2022-08)이 방역기간과 겹쳐 결과가 그 시기에 좌우되는 문제를 보완한다.
     마지막 예측 시점이 테스트 시작(2022-09) 이전이어야 하며, 아니면 ValueError.
-    기준(계절 나이브)도 같은 원점에서 함께 평가한다.
+    기준(계절 나이브)도 같은 원점에서 함께 평가한다. 예측 구간 방역 더미는 policy 가정(기본 hold)을 따른다.
     반환: (원점별 표, 후보별 평균 표 — MASE 오름차순)
     시간 복잡도: 원점 R × 후보 K × SARIMAX 적합.
     """
@@ -294,8 +315,9 @@ def rolling_origin_cv(y: pd.Series, candidates, dfm: pd.DataFrame | None = None,
             raise ValueError(f"원점 {o.date()}: 예측 구간이 테스트와 겹치거나 {horizon}개월이 안 됨")
         base = seasonal_naive_origin(y, ev.index, m)
         rows.append({"원점": o.date(), "모형": "기준: 전년 같은 달", **metrics(ev, base, tr, m)})
-        Xtr = X_all.loc[tr.index] if X_all is not None else None
-        Xev = X_all.loc[ev.index] if X_all is not None else None
+        Xp = policy_exog(X_all, tr.index[-1], policy)
+        Xtr = Xp.loc[tr.index] if Xp is not None else None
+        Xev = Xp.loc[ev.index] if Xp is not None else None
         if Xtr is not None:      # 학습 구간에서 변화가 없는 열(예: 2019년 원점의 covid)은 추정 불가 → 제외
             keep = Xtr.columns[Xtr.nunique() > 1]
             Xtr, Xev = Xtr[keep], Xev[keep]
@@ -656,11 +678,13 @@ def predict_negbin(res, index: pd.DatetimeIndex, X: pd.DataFrame | None = None,
 
 
 def select_fourier_k(dfm: pd.DataFrame, z_train, z_valid, y_train, y_valid, cand: Candidate,
-                     ks=(0, 1, 2, 3), use_covid: bool = True, use_log: bool = True) -> pd.DataFrame:
+                     ks=(0, 1, 2, 3), use_covid: bool = True, use_log: bool = True,
+                     policy: str = COVID_POLICY) -> pd.DataFrame:
     """같은 SARIMAX 후보에 월별 외생변수의 계절 표현만 바꿔 검증 지표를 비교한다.
 
     K=0 은 분기 더미(Q2~Q4), K≥1 은 분기 더미 대신 연간 푸리에 sin/cos K쌍(주기 12개월).
     dfm 은 to_monthly() 결과. cand.use_exog 는 True 여야 한다. 반환 표는 검증 MASE 오름차순.
+    검증 구간 방역 더미는 policy 가정(기본 hold: 학습 마지막 달 상태 유지)을 따른다.
     시간 복잡도: len(ks) × (SARIMAX 적합 + 롤링 예측).
     """
     if not cand.use_exog:
@@ -669,7 +693,7 @@ def select_fourier_k(dfm: pd.DataFrame, z_train, z_valid, y_train, y_valid, cand
         raise ValueError("ks 가 비어 있음")
     rows = []
     for k in ks:
-        X = make_exog_monthly(dfm, use_covid=use_covid, fourier_k=k)
+        X = policy_exog(make_exog_monthly(dfm, use_covid=use_covid, fourier_k=k), z_train.index[-1], policy)
         X_tr, X_va = X.loc[z_train.index], X.loc[z_valid.index]
         c = Candidate(f"{cand.name} K={k}", cand.order, cand.seasonal_order, True, cand.trend, cand.exog_cols)
         tab, _ = compare_candidates(z_train, z_valid, y_train, y_valid, [c], X_tr, X_va, use_log)

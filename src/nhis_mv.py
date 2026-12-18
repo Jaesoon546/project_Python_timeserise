@@ -441,14 +441,5 @@ def residual_lb(resid: pd.DataFrame, lags=(7, 14, 28), model_df: int = 0) -> pd.
 
 
 def policy_exog(x, origin, policy="hold"):
-    """원점 이후 방역 상태만 대체한다. 실제 일정은 사후 민감도 분석용이다."""
-    if policy not in ("hold", "actual", "omit"):
-        raise ValueError(f"알 수 없는 방역 가정: {policy}")
-    if x is None or "covid" not in x:
-        return x
-    if policy == "omit":
-        return x.drop(columns="covid")
-    out = x.copy()
-    if policy == "hold":
-        out.loc[out.index > origin, "covid"] = x.loc[origin, "covid"]
-    return out
+    """원점 이후 방역 상태만 대체한다. 공통 모듈 nt.policy_exog 와 같다 (템플릿과 같은 규칙)."""
+    return nt.policy_exog(x, origin, policy)

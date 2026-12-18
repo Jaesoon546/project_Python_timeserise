@@ -374,3 +374,48 @@ def test_rolling_origin_cv(fake_dfm):
     assert mean["MASE"].is_monotonic_increasing
     with pytest.raises(ValueError):                  # 예측이 테스트 구간과 겹치는 원점
         nt.rolling_origin_cv(y, cands, fake_dfm, origins=("2021-08-31",))
+
+
+# --- 방역 가정 (12/18 팀 확정: 예측 구간은 원점 상태 유지) ---------------------------
+def test_policy_exog(fake_dfm):
+    X = nt.make_exog_monthly(fake_dfm)
+    o = pd.Timestamp("2020-08-01")
+    held = nt.policy_exog(X, o)                                # 기본 hold
+    pd.testing.assert_frame_equal(held.loc[:o], X.loc[:o])     # 원점까지는 그대로
+    assert (held.loc[held.index > o, "covid"] == X.loc[o, "covid"]).all()
+    assert X.loc["2020-09-01":"2022-08-01", "covid"].sum() == 20   # 실제 일정은 검증 24개월 중 20개월
+    pd.testing.assert_frame_equal(nt.policy_exog(X, o, "actual"), X)
+    assert "covid" not in nt.policy_exog(X, o, "omit")
+    assert nt.policy_exog(None, o) is None
+    with pytest.raises(ValueError):
+        nt.policy_exog(X, o, "unknown")
+
+
+def _flip_future_covid(dfm, after):
+    """after 이후 달의 방역 일수를 뒤집은 복사본 (원점 이후 실제 일정이 달랐다고 가정)."""
+    out = dfm.copy()
+    later = out.index > pd.Timestamp(after)
+    out.loc[later, "covid_days"] = out.loc[later, "n_days"] - out.loc[later, "covid_days"]
+    return out
+
+
+def test_validation_does_not_see_future_covid(fake_dfm):
+    y = fake_dfm[nt.TARGET_COLS[3]]
+    z = nt.to_model_scale(y, True)
+    (ytr, yva, _), (ztr, zva, _) = nt.split(y), nt.split(z)
+    cand = nt.Candidate("AX", (1, 0, 0), use_exog=True, trend="c")
+    other = _flip_future_covid(fake_dfm, ytr.index[-1])
+    a = nt.select_fourier_k(fake_dfm, ztr, zva, ytr, yva, cand, ks=(0,))
+    b = nt.select_fourier_k(other, ztr, zva, ytr, yva, cand, ks=(0,))
+    pd.testing.assert_frame_equal(a, b)
+    c = nt.select_fourier_k(other, ztr, zva, ytr, yva, cand, ks=(0,), policy="actual")
+    assert not np.isclose(a["MASE"].iloc[0], c["MASE"].iloc[0])    # actual 은 미래 일정을 씀
+
+
+def test_rolling_origin_cv_holds_covid(fake_dfm):
+    y = fake_dfm[nt.TARGET_COLS[3]]
+    cands = [nt.Candidate("SX", (1, 0, 0), (0, 1, 1, 12), use_exog=True, exog_cols=("workdays", "covid"))]
+    other = _flip_future_covid(fake_dfm, "2020-08-01")
+    a, _ = nt.rolling_origin_cv(y, cands, fake_dfm, origins=("2020-08-31",))
+    b, _ = nt.rolling_origin_cv(y, cands, other, origins=("2020-08-31",))
+    pd.testing.assert_frame_equal(a, b)
