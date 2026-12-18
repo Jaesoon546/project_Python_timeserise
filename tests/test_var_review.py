@@ -67,3 +67,21 @@ def test_bad_month():
     d.iloc[0, 0] = -1
     with pytest.raises(ValueError, match="음수"):
         vr.run(d)
+
+
+def test_origin_policy_cannot_see_future():
+    import nhis_mv as mv
+
+    x = vr.nt.make_exog_monthly(sample())
+    for n in (56, 68, 80, 104):
+        origin = x.index[n-1]
+        changed = x.copy()
+        changed.iloc[n:, -1] = 1 - changed.iloc[n:, -1]
+        held = mv.policy_exog(x, origin)
+        pd.testing.assert_frame_equal(held, mv.policy_exog(changed, origin))
+        pd.testing.assert_frame_equal(held.iloc[:n], x.iloc[:n])
+        assert held.iloc[n:].covid.eq(x.loc[origin, "covid"]).all()
+    assert "covid" not in mv.policy_exog(x, origin, "omit")
+    pd.testing.assert_frame_equal(mv.policy_exog(x, origin, "actual"), x)
+    with pytest.raises(ValueError):
+        mv.policy_exog(x, origin, "unknown")

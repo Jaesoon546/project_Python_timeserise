@@ -214,7 +214,7 @@ def to_monthly(df_ts: pd.DataFrame) -> pd.DataFrame:
     열: 4질환 진료건수 월 합계, n_days(달력 일수), n_clinic_days(진료일수: 월~토 중 공휴일 아닌 날),
         n_workdays(월~금 중 공휴일 아닌 날, EDA 참고용), n_holiday_weekday(평일 공휴일),
         covid_days(방역기간에 든 날 수).
-    모두 달력으로 미리 아는 값이라 예측 시점 누수가 없다. 불완전한 달이 있으면 ValueError.
+    실제 일정을 집계한다. 원점 이후 미확정 정책과 임시공휴일은 별도 가정이 필요하다. 불완전한 달이 있으면 ValueError.
     시간 복잡도 O(n), 공간 O(n/30).
     """
     need = [*TARGET_COLS, "is_holiday", "is_weekend"]
@@ -242,7 +242,7 @@ def to_monthly(df_ts: pd.DataFrame) -> pd.DataFrame:
 
 def make_exog_monthly(dfm: pd.DataFrame, use_covid: bool = True, use_quarter: bool = True,
                       use_workdays: bool = True, fourier_k: int = MONTHLY_FOURIER_K) -> pd.DataFrame:
-    """월별 SARIMAX·음이항 외생변수. 모두 달력·정책 일자로 미리 아는 값이다.
+    """월별 SARIMAX·음이항 외생변수. 원점 이후 실제 정책 일정을 쓰면 사후 조건부 예측이다.
 
     - Q2·Q3·Q4   : 분기 더미 (1분기 기준). fourier_k ≥ 1 이면 대신 연간 푸리에 sin/cos 를 쓴다
     - workdays   : 그 달의 진료일수(월~토 중 공휴일 아닌 날, n_clinic_days) − 25
