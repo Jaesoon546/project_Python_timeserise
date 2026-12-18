@@ -161,16 +161,19 @@ def run(m):
                 detail.append((origin, name, c, val))
 
         score("naive", np.tile(train[-12:], (2, 1)))
-        hw = [
-            ExponentialSmoothing(
-                v,
-                seasonal="add",
-                seasonal_periods=12,
-                initialization_method="estimated",
-            ).fit()
-            for v in z.T
-        ]
-        score("HWES", np.expm1(np.column_stack([fit.forecast(24) for fit in hw])))
+        for name, damped in (("HWES", False), ("HWES-damped", True)):
+            hw = [
+                ExponentialSmoothing(
+                    v,
+                    trend="add" if damped else None,
+                    damped_trend=damped,
+                    seasonal="add",
+                    seasonal_periods=12,
+                    initialization_method="estimated",
+                ).fit()
+                for v in z.T
+            ]
+            score(name, np.expm1(np.column_stack([fit.forecast(24) for fit in hw])))
         if rank.vecm_allowed.iloc[0]:
             lag = max(1, order(z) - 1)
             fit = VECM(
