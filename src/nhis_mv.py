@@ -329,6 +329,8 @@ def statespace_rolling_forecast(res, S_eval: pd.DataFrame, X_eval: pd.DataFrame 
             k = S_eval.shape[1]
             lows.append(pd.DataFrame(ci[:keep, :k], index=idx, columns=S_eval.columns))
             ups.append(pd.DataFrame(ci[:keep, k:], index=idx, columns=S_eval.columns))
+        if s + step >= n:        # 마지막 원점: 실제값을 붙일 필요 없음 (상수 외생 열로 새 모형을 만들지 않음)
+            break
         cur = cur.extend(S_eval.iloc[s:s + keep], exog=X_eval.iloc[s:s + keep] if use_x else None)
     out = {"pred": pd.concat(preds)}
     if alpha is not None:
@@ -441,14 +443,5 @@ def residual_lb(resid: pd.DataFrame, lags=(7, 14, 28), model_df: int = 0) -> pd.
 
 
 def policy_exog(x, origin, policy="hold"):
-    """원점 이후 방역 상태만 대체한다. 실제 일정은 사후 민감도 분석용이다."""
-    if policy not in ("hold", "actual", "omit"):
-        raise ValueError(f"알 수 없는 방역 가정: {policy}")
-    if x is None or "covid" not in x:
-        return x
-    if policy == "omit":
-        return x.drop(columns="covid")
-    out = x.copy()
-    if policy == "hold":
-        out.loc[out.index > origin, "covid"] = x.loc[origin, "covid"]
-    return out
+    """원점 이후 방역 상태만 대체한다. 공통 모듈 nt.policy_exog 와 같다 (템플릿과 같은 규칙)."""
+    return nt.policy_exog(x, origin, policy)
