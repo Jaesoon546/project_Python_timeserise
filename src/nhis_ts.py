@@ -49,6 +49,7 @@ STEP = 24          # 원점 이동 간격 = HORIZON → 평가 구간 24개월�
 N_MONTHS = 128     # 2014-01 ~ 2024-08
 # 롤링 원점 교차검증 원점 (검증 영역 2022-08 까지 안에서 24개월씩 예측). 마지막 원점 = 고정 검증 구간
 CV_ORIGINS = ("2018-08-31", "2019-08-31", "2020-08-31")
+CLINIC_DAYS_CENTER = 25.0   # 진료일수(월~토 비공휴일) 중심화 값 (12/18 팀 확정)
 MONTHLY_FOURIER_K = 0   # 월별 기본은 분기 더미로 계절성 표현. 푸리에를 쓰려면 1~6
 
 # 일별 기준 (EDA·다변량 모듈용)
@@ -210,8 +211,9 @@ def make_exog(df_ts: pd.DataFrame, use_covid: bool = True, fourier_k: int = FOUR
 def to_monthly(df_ts: pd.DataFrame) -> pd.DataFrame:
     """일별 자료(prepare 결과)를 월별로 집계한다. 인덱스는 월 시작일(freq=MS).
 
-    열: 4질환 진료건수 월 합계, n_days(달력 일수), n_workdays(주말·공휴일 아닌 날),
-        n_holiday_weekday(평일 공휴일), covid_days(방역기간에 든 날 수).
+    열: 4질환 진료건수 월 합계, n_days(달력 일수), n_clinic_days(진료일수: 월~토 중 공휴일 아닌 날),
+        n_workdays(월~금 중 공휴일 아닌 날, EDA 참고용), n_holiday_weekday(평일 공휴일),
+        covid_days(방역기간에 든 날 수).
     모두 달력으로 미리 아는 값이라 예측 시점 누수가 없다. 불완전한 달이 있으면 ValueError.
     시간 복잡도 O(n), 공간 O(n/30).
     """
@@ -225,6 +227,7 @@ def to_monthly(df_ts: pd.DataFrame) -> pd.DataFrame:
     daily = pd.DataFrame({
         **{c: df_ts[c].astype(float) for c in TARGET_COLS},
         "n_days": 1,
+        "n_clinic_days": ((hol == 0) & (idx.dayofweek != 6)).astype(int),   # 일요일·공휴일 제외, 토요일 포함
         "n_workdays": ((hol == 0) & (wkend == 0)).astype(int),
         "n_holiday_weekday": ((hol == 1) & (wkend == 0)).astype(int),
         "covid_days": ((idx >= a) & (idx <= b)).astype(int),
@@ -242,11 +245,12 @@ def make_exog_monthly(dfm: pd.DataFrame, use_covid: bool = True, use_quarter: bo
     """월별 SARIMAX·음이항 외생변수. 모두 달력·정책 일자로 미리 아는 값이다.
 
     - Q2·Q3·Q4   : 분기 더미 (1분기 기준). fourier_k ≥ 1 이면 대신 연간 푸리에 sin/cos 를 쓴다
-    - workdays   : 그 달의 진료일수(평일 중 공휴일 아닌 날) − 21 (중심화, 계수 = 진료일 하루당 효과)
+    - workdays   : 그 달의 진료일수(월~토 중 공휴일 아닌 날, n_clinic_days) − 25
+                   (월평균 약 25일로 중심화, 계수 = 진료일 하루당 효과)
     - covid      : 그 달 일수의 절반 이상이 방역기간(2020-02-23~2022-04-17)이면 1
     계절 차분(D=1, s=12)을 쓰는 모형에는 분기 더미·푸리에를 넣지 않는다 (차분하면 사라짐).
     """
-    miss = [c for c in ["n_days", "n_workdays", "covid_days"] if c not in dfm.columns]
+    miss = [c for c in ["n_days", "n_clinic_days", "covid_days"] if c not in dfm.columns]
     if miss:
         raise ValueError(f"to_monthly() 결과가 아님: {miss} 열 없음")
     idx = dfm.index
@@ -260,7 +264,7 @@ def make_exog_monthly(dfm: pd.DataFrame, use_covid: bool = True, use_quarter: bo
         for q in (2, 3, 4):
             X[f"Q{q}"] = (idx.quarter == q).astype(int)
     if use_workdays:
-        X["workdays"] = dfm["n_workdays"].astype(float) - 21.0
+        X["workdays"] = dfm["n_clinic_days"].astype(float) - CLINIC_DAYS_CENTER
     if use_covid:
         X["covid"] = (dfm["covid_days"] / dfm["n_days"] >= 0.5).astype(int)
     leak = [c for c in X.columns if c.endswith("_phase_eda")]
