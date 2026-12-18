@@ -49,6 +49,7 @@ STEP = 24          # 원점 이동 간격 = HORIZON → 평가 구간 24개월�
 N_MONTHS = 128     # 2014-01 ~ 2024-08
 # 롤링 원점 교차검증 원점 (검증 영역 2022-08 까지 안에서 24개월씩 예측). 마지막 원점 = 고정 검증 구간
 CV_ORIGINS = ("2018-08-31", "2019-08-31", "2020-08-31")
+STATIONARY_ALPHA = 0.05   # 후보별 정상성 판정 유의수준 (ADF p < α, KPSS p ≥ α)
 COVID_POLICY = "hold"      # 예측 구간 방역 가정: 원점 시점 상태 유지 (12/18 팀 확정). "actual" 은 사후 민감도 분석용
 CLINIC_DAYS_CENTER = 25.0   # 진료일수(월~토 비공휴일) 중심화 값 (12/18 팀 확정)
 MONTHLY_FOURIER_K = 0   # 월별 기본은 분기 더미로 계절성 표현. 푸리에를 쓰려면 1~6
@@ -517,9 +518,98 @@ def rolling_forecast(res, z_eval: pd.Series, exog_eval: pd.DataFrame | None = No
     return out
 
 
+def adf_kpss(s: pd.Series, regression: str = "c", alpha: float = STATIONARY_ALPHA) -> dict:
+    """한 계열에 ADF·KPSS 를 함께 적용. 둘 다 정상을 지지할 때만 통과.
+
+    regression="c" 는 상수 주위 정상, "ct" 는 선형 추세 주위 정상(추세 정상)을 검정한다.
+    """
+    from statsmodels.tsa.stattools import adfuller, kpss
+
+    s = pd.Series(s).dropna().astype(float)
+    if len(s) < 20 or s.std() == 0:
+        raise ValueError(f"정상성 검정에 쓸 값이 부족하거나 일정함 (n={len(s)})")
+    p_adf = float(adfuller(s, autolag="AIC", regression=regression)[1])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")      # KPSS p값 표 범위 밖 경고
+        p_kpss = float(kpss(s, regression=regression, nlags="auto")[1])
+    return {"ADF p": p_adf, "KPSS p": p_kpss, "정상": bool(p_adf < alpha and p_kpss >= alpha)}
+
+
+def _arma_df(res) -> int:
+    """Ljung–Box 자유도 차감용 ARMA 계수 수 (절편·외생·분산 제외)."""
+    m = res.model
+    return int(sum(getattr(m, k, 0) or 0 for k in
+                   ("k_ar_params", "k_ma_params", "k_seasonal_ar_params", "k_seasonal_ma_params")))
+
+
+def sarimax_diagnostics(res, cand: Candidate, z: pd.Series, X: pd.DataFrame | None = None,
+                        lags=(12, 24), alpha: float = STATIONARY_ALPHA) -> dict:
+    """SARIMA·SARIMAX·ARIMAX 후보 하나의 정상성 진단 (학습 구간).
+
+    1) 입력 정상성: 외생 효과를 뺀 오차 u = z − Xβ̂ 에 후보의 차분(d, D·s)을 적용한 계열이
+       ADF·KPSS 모두 정상인가. 후보가 ARMA 로 다루는 바로 그 계열이다.
+       (β̂ 는 같은 적합에서 추정한 값이라 ADF 임계값이 약간 관대하다: 참고와 함께 본다)
+       trend 에 't' 가 있으면 추세 정상('ct')으로 검정한다.
+    2) AR 근: 계절 AR 을 포함한 AR 다항식 근의 최소 절댓값 > 1 (단위원 밖) 이면 정상.
+       enforce_stationarity=False 로 적합하므로 따로 확인해야 한다. AR 항이 없으면 통과.
+    3) 잔차 Ljung–Box(12·24): 남은 자기상관 표시용 (선택 기준 아님).
+    정상성 통과 = 1) 과 2) 모두 만족.
+    """
+    d, D, per = cand.order[1], cand.seasonal_order[1], cand.seasonal_order[3]
+    u = z.astype(float).copy()
+    Xc = exog_for(cand, X)
+    if Xc is not None:
+        beta = res.params[list(Xc.columns)]
+        u = u - Xc.loc[u.index].astype(float) @ beta
+    for _ in range(D):
+        u = u.diff(per)
+    for _ in range(d):
+        u = u.diff()
+    test = adf_kpss(u, "ct" if cand.trend and "t" in cand.trend else "c", alpha)
+    roots = np.asarray(res.arroots) if len(np.atleast_1d(res.arroots)) else np.array([])
+    min_root = float(np.abs(roots).min()) if roots.size else np.nan
+    ar_ok = bool(np.isnan(min_root) or min_root > 1.0 + 1e-6)
+    skip = d + D * per
+    r = pd.Series(np.asarray(res.resid), index=z.index).iloc[max(skip, 1):]
+    from statsmodels.stats.diagnostic import acorr_ljungbox
+    lb = acorr_ljungbox(r, lags=list(lags), model_df=_arma_df(res))["lb_pvalue"].values
+    return {"입력 ADF p": test["ADF p"], "입력 KPSS p": test["KPSS p"], "AR 최소근": min_root,
+            **{f"LB{l} p": float(v) for l, v in zip(lags, lb)},
+            "정상성 통과": bool(test["정상"] and ar_ok)}
+
+
+def negbin_diagnostics(res, lags=(12, 24), alpha: float = STATIONARY_ALPHA) -> dict:
+    """음이항 회귀의 정상성 진단: 추세·외생 평균을 뺀 피어슨 잔차가 ADF·KPSS 모두 정상인가.
+
+    잔차에 단위근이 남으면 평균식(추세 + X)이 비정상성을 설명하지 못한 것이다. AR 항은 없다.
+    """
+    from statsmodels.stats.diagnostic import acorr_ljungbox
+
+    r = pd.Series(np.asarray(res.resid_pearson))
+    test = adf_kpss(r, "c", alpha)
+    lb = acorr_ljungbox(r, lags=list(lags))["lb_pvalue"].values
+    return {"입력 ADF p": test["ADF p"], "입력 KPSS p": test["KPSS p"], "AR 최소근": np.nan,
+            **{f"LB{l} p": float(v) for l, v in zip(lags, lb)}, "정상성 통과": test["정상"]}
+
+
+def pick_stationary(tab: pd.DataFrame, exclude=()) -> str:
+    """정상성 통과 후보 중 검증 MASE 가 가장 낮은 모형 이름. 통과 후보가 없으면 ValueError."""
+    t = tab.drop(index=[i for i in exclude if i in tab.index])
+    if "정상성 통과" not in t:
+        raise ValueError("정상성 진단 열이 없음 (compare_candidates 결과를 넘길 것)")
+    ok = t[t["정상성 통과"].fillna(False).astype(bool) & t["MASE"].notna()]
+    if ok.empty:
+        raise ValueError("정상성을 통과한 후보가 없음: 차분(d·D)·추세(trend='ct')를 바꾼 후보를 추가할 것")
+    return ok["MASE"].idxmin()
+
+
 def compare_candidates(z_train, z_valid, y_train, y_valid, candidates, X_train=None, X_valid=None,
                        use_log=True, m: int = SEASON) -> tuple[pd.DataFrame, dict]:
-    """후보 모형을 학습 구간에 적합하고 검증 구간 예측 지표로 비교 (월별: 원점에서 24개월 한 번에)."""
+    """후보 모형을 학습 구간에 적합하고 검증 구간 예측 지표로 비교 (월별: 원점에서 24개월 한 번에).
+
+    후보마다 학습 구간 정상성 진단(sarimax_diagnostics: 차분·외생 제거 후 ADF·KPSS, AR 근, Ljung–Box)을
+    함께 기록한다. 최종 선택은 pick_stationary 로 '정상성 통과' 후보 안에서 한다.
+    """
     if not candidates:
         raise ValueError("후보 모형 목록이 비어 있음")
     names = [c.name for c in candidates]
@@ -534,7 +624,11 @@ def compare_candidates(z_train, z_valid, y_train, y_valid, candidates, X_train=N
             zhat = rolling_forecast(res, z_valid, exog_for(c, X_valid))
             yhat = from_model_scale(zhat, use_log)
             met = metrics(y_valid, yhat, y_train, m)
-            rows.append({"모형": c.name, "수렴": ok, "AIC": res.aic, "BIC": res.bic, **met})
+            try:
+                diag = sarimax_diagnostics(res, c, z_train, X_train)
+            except ValueError as ex:
+                diag = {"정상성 통과": False, "진단 오류": str(ex)[:80]}
+            rows.append({"모형": c.name, "수렴": ok, "AIC": res.aic, "BIC": res.bic, **met, **diag})
             fitted[c.name] = res
         except Exception as ex:  # 한 후보 실패가 전체를 멈추지 않게
             rows.append({"모형": c.name, "수렴": False, "오류": str(ex)[:80]})
@@ -687,7 +781,8 @@ def select_fourier_k(dfm: pd.DataFrame, z_train, z_valid, y_train, y_valid, cand
     """같은 SARIMAX 후보에 월별 외생변수의 계절 표현만 바꿔 검증 지표를 비교한다.
 
     K=0 은 분기 더미(Q2~Q4), K≥1 은 분기 더미 대신 연간 푸리에 sin/cos K쌍(주기 12개월).
-    dfm 은 to_monthly() 결과. cand.use_exog 는 True 여야 한다. 반환 표는 검증 MASE 오름차순.
+    dfm 은 to_monthly() 결과. cand.use_exog 는 True 여야 한다.
+    반환 표는 정상성 통과 K 먼저, 그 안에서 검증 MASE 오름차순 (첫 행 = 선택).
     검증 구간 방역 더미는 policy 가정(기본 hold: 학습 마지막 달 상태 유지)을 따른다.
     시간 복잡도: len(ks) × (SARIMAX 적합 + 롤링 예측).
     """
@@ -703,7 +798,11 @@ def select_fourier_k(dfm: pd.DataFrame, z_train, z_valid, y_train, y_valid, cand
         tab, _ = compare_candidates(z_train, z_valid, y_train, y_valid, [c], X_tr, X_va, use_log)
         rows.append(tab.assign(K=k))
     out = pd.concat(rows)
-    return out.sort_values("MASE") if "MASE" in out else out
+    if "MASE" not in out:
+        return out
+    # 정상성 통과한 K 를 먼저, 그 안에서 검증 MASE 순 (첫 행이 선택)
+    passed = out["정상성 통과"].fillna(False).astype(bool) if "정상성 통과" in out else False
+    return out.assign(_p=~passed).sort_values(["_p", "MASE"]).drop(columns="_p")
 
 
 # ---------------------------------------------------------------------------
@@ -715,8 +814,7 @@ def residual_tests(res, lags=(12, 24), skip: int = SEASON + 1) -> pd.DataFrame:
     from scipy import stats
 
     r = pd.Series(res.resid).iloc[skip:]
-    k = len(res.params) - (res.model.k_exog or 0) - 1  # ARMA 계수 수 (sigma2 제외)
-    lb = acorr_ljungbox(r, lags=list(lags), model_df=max(k, 0))
+    lb = acorr_ljungbox(r, lags=list(lags), model_df=_arma_df(res))   # ARMA 계수 수만 차감
     lb.index = [f"Ljung–Box lag {l}" for l in lags]
     lb = lb.rename(columns={"lb_stat": "통계량", "lb_pvalue": "p"})
     jb = stats.jarque_bera(r)

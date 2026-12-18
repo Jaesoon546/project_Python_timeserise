@@ -419,3 +419,50 @@ def test_rolling_origin_cv_holds_covid(fake_dfm):
     a, _ = nt.rolling_origin_cv(y, cands, fake_dfm, origins=("2020-08-31",))
     b, _ = nt.rolling_origin_cv(y, cands, other, origins=("2020-08-31",))
     pd.testing.assert_frame_equal(a, b)
+
+
+# --- 후보별 정상성 검증 (12/18 팀 기준: 모든 후보가 거친다) ----------------------------
+def _ar1(n=120, phi=0.5, seed=1):
+    rng = np.random.default_rng(seed)
+    e = rng.standard_normal(n)
+    x = np.zeros(n)
+    for t in range(1, n):
+        x[t] = phi * x[t - 1] + e[t]
+    return pd.Series(x, index=pd.date_range("2014-01-01", periods=n, freq="MS"))
+
+
+def test_adf_kpss_separates_stationary_and_random_walk():
+    assert nt.adf_kpss(_ar1())["정상"]
+    rw = _ar1(phi=1.0)
+    assert not nt.adf_kpss(rw)["정상"]
+    with pytest.raises(ValueError):
+        nt.adf_kpss(pd.Series([1.0] * 30))
+
+
+def test_sarimax_diagnostics_flags_unit_root():
+    ok = nt.Candidate("AR1", (1, 0, 0), trend="c")
+    res, _ = nt.fit_sarimax(_ar1() + 10, ok)
+    d = nt.sarimax_diagnostics(res, ok, _ar1() + 10)
+    assert d["정상성 통과"] and d["AR 최소근"] > 1 and {"LB12 p", "LB24 p"} <= set(d)
+    rw = _ar1(phi=1.0)
+    res2, _ = nt.fit_sarimax(rw, ok)
+    assert not nt.sarimax_diagnostics(res2, ok, rw)["정상성 통과"]          # d=0 인데 단위근
+    d1 = nt.Candidate("ARI", (1, 1, 0))
+    res3, _ = nt.fit_sarimax(rw, d1)
+    assert nt.sarimax_diagnostics(res3, d1, rw)["정상성 통과"]              # 차분하면 통과
+
+
+def test_compare_candidates_reports_stationarity(fake_dfm):
+    y = fake_dfm[nt.TARGET_COLS[0]]
+    z = nt.to_model_scale(y, True)
+    (ytr, yva, _), (ztr, zva, _) = nt.split(y), nt.split(z)
+    tab, _ = nt.compare_candidates(ztr, zva, ytr, yva, [nt.Candidate("S", (1, 0, 0), (0, 1, 1, 12))])
+    assert {"입력 ADF p", "입력 KPSS p", "AR 최소근", "정상성 통과"} <= set(tab.columns)
+
+
+def test_pick_stationary():
+    tab = pd.DataFrame({"MASE": [0.5, 0.7, 0.9], "정상성 통과": [False, True, True]}, index=["a", "b", "c"])
+    assert nt.pick_stationary(tab) == "b"
+    assert nt.pick_stationary(tab, exclude=["b"]) == "c"
+    with pytest.raises(ValueError):
+        nt.pick_stationary(tab.assign(**{"정상성 통과": False}))

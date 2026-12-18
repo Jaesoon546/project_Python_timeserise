@@ -191,3 +191,29 @@ def test_varmax_ma_warm_start_not_worse():
     warm, _, meth = mv.fit_varmax(S, (1, 1), maxiter=200)
     assert warm.llf >= plain.llf - 1e-6
     assert meth in {"lbfgs", "lbfgs→powell", "warm", "warm→powell"}
+
+
+# --- 후보별 정상성 검증 -----------------------------------------------------------------
+def _var1(n=120, a=0.5, seed=3):
+    rng = np.random.default_rng(seed)
+    k = len(nt.TARGET_COLS)
+    x = np.zeros((n, k))
+    for t in range(1, n):
+        x[t] = a * x[t - 1] + rng.standard_normal(k)
+    return pd.DataFrame(x, columns=nt.TARGET_COLS, index=pd.date_range("2014-01-01", periods=n, freq="MS"))
+
+
+def test_multivariate_diagnostics_var():
+    W = _var1()
+    d = mv.multivariate_diagnostics(mv.fit_var(W, 1), W)
+    assert d["정상성 통과"] and d["입력 정상 계열 수"] == 4 and d["AR 최소근"] > 1
+    rw = _var1(a=1.0)
+    assert not mv.multivariate_diagnostics(mv.fit_var(rw, 1), rw)["정상성 통과"]
+
+
+def test_ar_min_root_varmax_matches_var():
+    W = _var1(n=100)
+    sc = mv.Standardizer(W)
+    res, ok, _ = mv.fit_varmax(sc.fwd(W), (1, 0))
+    r_var = mv.ar_min_root(mv.fit_var(sc.fwd(W), 1))
+    assert abs(mv.ar_min_root(res) - r_var) < 0.2 and mv.ar_min_root(res) > 1
