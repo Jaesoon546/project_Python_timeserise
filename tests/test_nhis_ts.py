@@ -466,3 +466,14 @@ def test_pick_stationary():
     assert nt.pick_stationary(tab, exclude=["b"]) == "c"
     with pytest.raises(ValueError):
         nt.pick_stationary(tab.assign(**{"정상성 통과": False}))
+
+
+def test_no_ar_terms_do_not_fail_root_check():
+    """AR 항이 없는 모형(airline 등)은 AR 최소근 NaN, 근 조건 자동 통과. 불통과는 입력 검정 때문만."""
+    ma = nt.Candidate("MA1", (0, 0, 1), trend="c")
+    z = _ar1(phi=0.0) + 5
+    res, _ = nt.fit_sarimax(z, ma)
+    d = nt.sarimax_diagnostics(res, ma, z)
+    assert d["AR 항 수"] == 0 and np.isnan(d["AR 최소근"])
+    assert d["정상성 통과"] == (d["입력 ADF p"] < 0.05 and d["입력 KPSS p"] >= 0.05)
+    assert d["입력 판정"].startswith("정상")
