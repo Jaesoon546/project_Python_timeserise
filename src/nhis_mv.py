@@ -445,3 +445,61 @@ def residual_lb(resid: pd.DataFrame, lags=(7, 14, 28), model_df: int = 0) -> pd.
 def policy_exog(x, origin, policy="hold"):
     """원점 이후 방역 상태만 대체한다. 공통 모듈 nt.policy_exog 와 같다 (템플릿과 같은 규칙)."""
     return nt.policy_exog(x, origin, policy)
+
+
+# ---------------------------------------------------------------------------
+# 7. 후보별 정상성 진단 (템플릿 nt.sarimax_diagnostics 와 같은 기준)
+# ---------------------------------------------------------------------------
+def input_stationarity(W: pd.DataFrame, X: pd.DataFrame | None = None,
+                       alpha: float = nt.STATIONARY_ALPHA) -> pd.DataFrame:
+    """다변량 후보가 정상이라고 보고 다루는 입력 계열의 ADF·KPSS (계열별).
+
+    W 는 후보의 변환 결과(level 또는 D12) 학습 구간. X 가 있으면 계열마다 상수 + X 로 OLS 회귀한
+    잔차(외생 효과를 뺀 계열)를 검정한다. VARX 의 X 계수와 똑같지는 않으므로 근사 진단이다.
+    """
+    import statsmodels.api as sm
+
+    rows = {}
+    for c in W.columns:
+        s = W[c].dropna().astype(float)
+        if X is not None and X.shape[1]:
+            s = sm.OLS(s, sm.add_constant(X.loc[s.index].astype(float), has_constant="add")).fit().resid
+        rows[c] = nt.adf_kpss(s, "c", alpha)
+    return pd.DataFrame(rows).T
+
+
+def ar_min_root(res) -> float:
+    """VAR(statsmodels VARResults) 또는 VARMAX 상태공간 결과의 AR 특성근 최소 절댓값 (>1 이면 안정).
+
+    VARMAX 는 AR 계수 행렬로 동반행렬을 만들어 고유값 λ 의 역수 1/|λ| 를 근으로 본다. AR 항이 없으면 NaN.
+    """
+    if hasattr(res, "roots") and hasattr(res, "k_ar"):
+        r = np.asarray(res.roots)
+        return float(np.abs(r).min()) if r.size else np.nan
+    A = getattr(res, "coefficient_matrices_var", None)
+    if A is None or len(A) == 0:
+        return np.nan
+    A = np.asarray(A)
+    p, k = A.shape[0], A.shape[1]
+    comp = np.zeros((k * p, k * p))
+    comp[:k, :] = np.hstack(list(A))
+    if p > 1:
+        comp[k:, :-k] = np.eye(k * (p - 1))
+    lam = np.abs(np.linalg.eigvals(comp)).max()
+    return float(1 / lam) if lam > 0 else np.inf
+
+
+def multivariate_diagnostics(res, W_fit: pd.DataFrame, X_fit: pd.DataFrame | None = None,
+                             alpha: float = nt.STATIONARY_ALPHA) -> dict:
+    """VAR·VARX·VARMA·VARMAX 후보 하나의 정상성 진단.
+
+    정상성 통과 = 입력 계열 4개 모두 ADF·KPSS 정상 (input_stationarity) 그리고 AR 특성근 모두 단위원 밖.
+    잔차 Ljung–Box(12) 최소 p 는 남은 자기상관 표시용이다.
+    """
+    st = input_stationarity(W_fit, X_fit, alpha)
+    root = ar_min_root(res)
+    root_ok = bool(np.isnan(root) or root > 1.0 + 1e-6)
+    resid = pd.DataFrame(np.asarray(res.resid), columns=W_fit.columns)
+    lb = residual_lb(resid.iloc[1:], (12,))
+    return {"입력 정상 계열 수": int(st["정상"].sum()), "AR 최소근": root,
+            "LB12 최소 p": float(lb.min().min()), "정상성 통과": bool(st["정상"].all() and root_ok)}
