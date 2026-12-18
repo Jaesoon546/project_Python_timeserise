@@ -21,6 +21,7 @@ def sample():
     )
     d["n_days"] = d.index.days_in_month
     d["n_workdays"] = rng.integers(18, 24, len(d))
+    d["n_clinic_days"] = d["n_workdays"] + 4
     d["covid_days"] = 0
     d.iloc[74:100, -1] = 28
     return d

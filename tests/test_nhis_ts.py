@@ -312,7 +312,19 @@ def test_make_exog_monthly(fake_dfm):
     assert list(F.columns) == ["sin1", "cos1", "sin2", "cos2", "workdays"]
     np.testing.assert_allclose(F["sin1"].iloc[:12].values, F["sin1"].iloc[12:24].values, atol=1e-12)
     with pytest.raises(ValueError):
-        nt.make_exog_monthly(fake_dfm.drop(columns=["n_workdays"]))
+        nt.make_exog_monthly(fake_dfm.drop(columns=["n_clinic_days"]))
+
+
+def test_clinic_days_definition(fake_df, fake_dfm):
+    """진료일수 = 월~토 중 공휴일 아닌 날 (토요일 포함, 일요일·공휴일 제외), 모형 변수는 − 25."""
+    df = nt.prepare(fake_df)
+    may = df.loc["2016-05"]
+    expect = ((may["is_holiday"] == 0) & (may.index.dayofweek != 6)).sum()
+    assert fake_dfm.loc["2016-05-01", "n_clinic_days"] == expect
+    assert (fake_dfm["n_clinic_days"] >= fake_dfm["n_workdays"]).all()
+    X = nt.make_exog_monthly(fake_dfm)
+    np.testing.assert_allclose(X["workdays"], fake_dfm["n_clinic_days"] - 25.0)
+    assert abs(X["workdays"].mean()) < 1.5               # 월평균 약 25일 → 중심화 후 평균 0 근처
 
 
 def test_seasonal_naive_origin(fake_dfm):
