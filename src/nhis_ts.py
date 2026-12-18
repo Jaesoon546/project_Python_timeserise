@@ -508,6 +508,8 @@ def rolling_forecast(res, z_eval: pd.Series, exog_eval: pd.DataFrame | None = No
             part = pd.DataFrame({"pred": np.asarray(fc.predicted_mean),
                                  "lower": ci[:, 0], "upper": ci[:, 1]}, index=z_eval.index[s:e])
         preds.append(part.iloc[:keep])
+        if s + step >= n:        # 마지막 원점: 더 예측할 것이 없으므로 실제값을 붙이지 않는다
+            break                # (hold 가정의 상수 방역 열로 새 모형을 만들면 statsmodels 0.14 가 거부)
         x_o = exog_eval.iloc[s:s + keep] if use_exog else None
         cur = cur.extend(z_eval.iloc[s:s + keep], exog=x_o)
     out = pd.concat(preds)
@@ -568,6 +570,8 @@ def rolling_forecast_paths(res, z_eval: pd.Series, exog_eval: pd.DataFrame | Non
         parts.append(pd.DataFrame({
             "origin": z_eval.index[s], "h": np.arange(1, e - s + 1),
             "pred": np.asarray(fc.predicted_mean)}, index=z_eval.index[s:e]))
+        if s + step >= n:        # 마지막 원점은 실제값을 붙일 필요가 없다 (rolling_forecast 와 같음)
+            break
         keep = min(step, n - s)
         x_o = exog_eval.iloc[s:s + keep] if use_exog else None
         cur = cur.extend(z_eval.iloc[s:s + keep], exog=x_o)

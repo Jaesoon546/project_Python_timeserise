@@ -329,6 +329,8 @@ def statespace_rolling_forecast(res, S_eval: pd.DataFrame, X_eval: pd.DataFrame 
             k = S_eval.shape[1]
             lows.append(pd.DataFrame(ci[:keep, :k], index=idx, columns=S_eval.columns))
             ups.append(pd.DataFrame(ci[:keep, k:], index=idx, columns=S_eval.columns))
+        if s + step >= n:        # 마지막 원점: 실제값을 붙일 필요 없음 (상수 외생 열로 새 모형을 만들지 않음)
+            break
         cur = cur.extend(S_eval.iloc[s:s + keep], exog=X_eval.iloc[s:s + keep] if use_x else None)
     out = {"pred": pd.concat(preds)}
     if alpha is not None:
