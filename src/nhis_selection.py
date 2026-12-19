@@ -6,6 +6,21 @@ import nhis_ts as nt
 import nhis_disease as nd
 
 
+def orders(disease):
+    # 공통 저차 모형을 보존하고 눈병에만 추가한다.
+    yield from [(0, 1), (0, 2), (0, 3), (1, 0), (2, 0), (1, 1), (1, 2), (2, 1)]
+    if disease == "눈병":
+        yield from [(3, 0), (4, 0), (3, 1), (2, 2), (1, 3), (0, 4)]
+        # 분기·반기·세 분기와 학습 차분 ACF의 8시차. 목록에 적힌 계수만 적합한다.
+        for lag in (3, 6, 8, 9):
+            for q in (0, 1):
+                yield [1, lag], q
+                if lag != 3:  # [1,2,3]은 p=3과 동일
+                    yield [1, 2, lag], q
+            for p in (0, 1, 2):
+                yield p, [1, lag]
+
+
 def candidates(disease):
     if disease == "눈병":
         families = [(0, (0, 1, 1, 12))]
@@ -14,7 +29,7 @@ def candidates(disease):
     else:
         raise ValueError("눈병·피부염 전용")
     for k, seasonal in families:
-        for p, q in [(0, 1), (0, 2), (0, 3), (1, 0), (2, 0), (1, 1), (1, 2), (2, 1)]:
+        for p, q in orders(disease):
             name = f"SARIMAX({p},1,{q})({', '.join(map(str, seasonal[:3]))})12"
             if k:
                 name = f"ARIMAX({p},1,{q}) + Fourier K={k}"
