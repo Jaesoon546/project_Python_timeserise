@@ -22,10 +22,10 @@ def load_daily(local_csv=None):
     raise FileNotFoundError("공용 nhis.py를 찾지 못했습니다. 개인 실행은 LOCAL_CSV를 지정하세요.")
 
 
-def design(monthly, candidate, origin):
+def design(monthly, candidate, origin, fourier_k=0):
     """Use only nonconstant columns at this origin. Never extrapolate an end date."""
     x = nt.make_exog_monthly(monthly, use_quarter=not candidate.seasonal_order[1],
-                             fourier_k=0, use_covid=True)
+                             fourier_k=fourier_k, use_covid=True)
     x = nt.policy_exog(x, origin, "hold")
     x = x.loc[:, x.loc[:origin].nunique() > 1]
     if any(col.endswith("_phase_eda") for col in x):
@@ -77,7 +77,7 @@ def forecast(res, x):
     return table
 
 
-def validation(y, monthly, candidate):
+def validation(y, monthly, candidate, fourier_k=0):
     """No test observations allowed. Reuse the 80-month fit for chapter 7."""
     expected = pd.date_range("2014-01", periods=104, freq="MS")
     if not y.index.equals(expected) or not monthly.index.equals(expected):
@@ -87,7 +87,7 @@ def validation(y, monthly, candidate):
         train = y.loc[:origin]
         truth = y.iloc[len(train):len(train)+24]
         end = train.index[-1]
-        x = design(monthly.loc[:truth.index[-1]], candidate, end)
+        x = design(monthly.loc[:truth.index[-1]], candidate, end, fourier_k)
         res, log = fit(train, x.iloc[:len(train)], candidate)
         pred = forecast(res, x.iloc[len(train):len(train)+24])
         base = nt.seasonal_naive_origin(y, truth.index)
