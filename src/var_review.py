@@ -1,5 +1,6 @@
 """Monthly NHIS VAR diagnostics. Only the first 104 months enter this module."""
 
+import warnings
 from itertools import permutations, product
 
 import numpy as np
@@ -58,12 +59,23 @@ def cointegration(z, st):
         ((level.adf >= 0.05) & (level.kpss < 0.05) & (level.za_p >= 0.05)).all()
         and st[st["transform"] == "D1"].stationary.all()
     )
-    ranks = [select_coint_rank(z, 0, lag).rank for lag in range(1, 6)]
-    use = supported and len(set(ranks)) == 1 and 0 < ranks[0] < z.shape[1]
+    ranks, issues = [], []
+    for lag in range(1, 6):
+        with warnings.catch_warnings(record=True) as log:
+            warnings.simplefilter("always")
+            try:
+                rank = select_coint_rank(z, 0, lag).rank
+            except (ValueError, np.linalg.LinAlgError):
+                rank = np.nan
+        issue = not np.isfinite(rank) or any(w.category.__name__ == "ComplexWarning" for w in log)
+        issues.append(issue)
+        ranks.append(np.nan if issue else rank)
+    use = supported and not any(issues) and len(set(ranks)) == 1 and 0 < ranks[0] < z.shape[1]
     return pd.DataFrame(
         dict(
             diff_lag=range(1, 6),
             rank=ranks,
+            numerical_warning=issues,
             trends_if_I1=z.shape[1] - np.array(ranks),
             I1_supported=supported,
             vecm_allowed=use,
@@ -276,3 +288,4 @@ def paired(gaps):
     return pd.DataFrame(
         rows, columns=["model", "gap_2018", "gap_2020", "mean_gap", "p_exploratory"]
     )
+
