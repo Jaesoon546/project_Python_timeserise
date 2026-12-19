@@ -13,6 +13,8 @@ project_Python_timeserise/
 ├── src/
 │   ├── nhis_ts.py                # 공통 상수·함수 (검증, 월별 집계, 분할, 외생변수, 지표, 예측, 롤링 원점 검증, 검정, 저장)
 │   ├── nhis_mv.py                # 다변량·지수평활 (VAR/VARX, VARMA/VARMAX, SES/HWES, 차분 역변환)
+│   ├── mv_pipeline.py            # 원점별 후보 검정, 선정, 역차분과 예측구간
+│   ├── var_review.py             # 7-3 심화 검정
 │   └── synthetic.py              # 테스트용 합성 데이터 (실제 테이블과 같은 24열)
 ├── scripts/
 │   ├── run_notebook.py           # 템플릿을 질환별로 처음부터 끝까지 실행
@@ -115,7 +117,7 @@ sudo chown -R p3-room:p3-room "$W"
 네 질환을 한꺼번에 다루는 VAR 계열(VAR, VARX, VARMA, VARMAX)과 지수평활(SES, HWES)을 **팀 공통 월별 기준**으로 평가한다.
 월 합계, 학습 2014-01~2020-08(80개월) / 검증 2020-09~2022-08(24개월) / 테스트 2022-09~2024-08(24개월), 원점에서 24개월을 한 번에 예측,
 기준 = 전년 같은 달 반복, 주 지표 MASE(m=12). 보조로 롤링 원점(2018-08·2019-08·2020-08) 검증을 함께 본다.
-결과는 `results/multivariate/` 에 저장되고 `summary.csv` 는 질환별 템플릿과 같은 열 이름(+`계열`)이라 팀장 취합 코드에 그대로 들어간다.
+[10번 통합 노트북](notebooks/10_var_varmax_es.ipynb) 하나만 전체 실행한다. 11번은 이동 안내만 남겼다. 기본 결과 위치는 `results/multivariate/`이며 이전 파일이 있으면 `results/mv_runs/<UTC 실행시각>/multivariate/`에 저장한다. 취합 시 노트북 마지막에 표시된 경로의 summary.csv 한 건을 사용한다.
 
 | 장 | 내용 | 주요 결과 파일 |
 |---|---|---|
@@ -124,18 +126,19 @@ sudo chown -R p3-room:p3-room "$W"
 | 3 | 분할 (팀 공통) | `05_split.csv` |
 | 4 | 정상성 ADF·KPSS (원본, 1차, 계절, 복합 차분) | `06_stationarity.csv` |
 | 5 | VAR 차수 선택, 그랜저 인과(계절차분 VAR / VARX), 요한센 공적분 | `07_var_order.*` `08_granger.*` `09_johansen.csv` |
-| 6 | 후보 정의 (VAR 2, VARX 4, VARMA 2, VARMAX 2, SES, HWES 2) | |
-| 7 | 검증 비교, 롤링 원점 검증, 계열별 1개 선택 | `10_candidates.csv` `11_valid.csv` `12_rolling_origin_cv.csv` `13_selected.csv` |
+| 6 | 후보 정의 (VAR 4, VARX 15, VARMA 2, VARMAX 2, SES, HWES 2) | |
+| 7 | 검증 비교, 롤링 원점 검증, 계열별 적격 후보 선택 | `10_candidates.csv` `11_valid.csv` `12_rolling_origin_cv.csv` `13_selected.csv` |
+| 7-3 | 기존 11번의 구조변화·공적분·시나리오·순서 민감도 | `review/` 표 13개와 그림 2개 |
 | 8 | 충격반응(IRF)·분산분해(FEVD) | `14_irf.png` `14_fevd.csv` |
-| 9 | 테스트 1회 평가 (학습+검증으로 재적합), 95% 구간 포함률, 지평별(1~12, 13~24개월) | `15_test*.csv` `16_test_by_horizon.csv` `17_test_forecast.png` |
+| 9 | 기존 테스트 재평가 (학습+검증으로 재적합), 95% 구간 포함률, 지평별(1~12, 13~24개월) | `15_test*.csv` `16_test_by_horizon.csv` `17_test_forecast.png` |
 | 10 | 잔차 진단 (Ljung–Box, 다변량 포트맨토, 정규성) | `18_residual_*` |
 | 11–12 | 팀 취합 summary, 보고서 칸 (알고리즘·복잡도, 사용 함수, 검증, 해석, 한계) | `summary.csv` |
 
-실행 시간은 4코어 기준 약 10분이며 대부분이 VARMAX(1,1) 최우추정(약 3분)과 롤링 원점 재적합이다. 빠르게 확인할 때는 0장에서 `RUN_VARMA = False` (약 1분).
-학습 80개월에 4변량이라 VARMA 차수는 (1,0)·(1,1) 로 제한했다. VARMA 우도는 봉우리가 여러 개라 라이브러리 버전에 따라
-다른 국소해에 빠질 수 있어, `mv.fit_varmax` 는 여러 최적화 경로와 VARMAX(p,0) 해에서의 재시작을 시도하고 로그우도가 가장 큰 해를 고른다.
+공용 서버에서 저장소 전체를 동기화하고 커널 재시작 후 실행한다. 개인 환경은 LOCAL_CSV 또는 NHIS_CSV를 사용한다. RUN_VARMA가 True여도 80개월 입력 검정에 실패한 VARMA·VARMAX는 최우추정을 생략한다. 수렴 실패와 제외 사유는 13_selected.csv에 기록한다.
 
 ## 결과 취합 (팀장)
+
+다변량 분석을 여러 번 실행했다면 아래 예시에서 기존 multivariate 경로를 빼고 이번 실행의 summary.csv 경로를 지정한다.
 
 각자 `results/<slug>/summary.csv` 가 생기면 아래로 한 표를 만든다.
 
@@ -170,25 +173,14 @@ docker build -t nhis-ts . && docker run --rm nhis-ts   # 컨테이너에서 전�
 - 서버 접속 정보(`~/.dbenv`, 비밀번호, 키)와 데이터 CSV 는 이 공개 저장소에 올리지 않는다. 자세한 규칙은 [SECURITY.md](SECURITY.md).
 
 
-## VAR 추가 검정 실행 (2026-12-18)
+## 통합 VAR 결과 해석
 
-공용 Jupyter에서 [11_var_review.ipynb](notebooks/11_var_review.ipynb)를 연 뒤 커널을 재시작하고 전체 셀을 실행한다. 10번을 먼저 실행할 필요가 없다. 공용 서버는 nhis.py를 사용한다. 개인 실행은 NHIS_CSV 환경변수 또는 LOCAL_CSV에 CSV 절대경로를 지정한다. 새 의존성은 없다.
-
-- [10번](notebooks/10_var_varmax_es.ipynb)은 기존 모형 비교와 테스트 기록에 사용한다. BIC 후보는 롤링 원점마다 차수를 다시 구한다. 12_rolling_origin_cv.csv의 lag가 실제 사용 차수다.
-- [11번](notebooks/11_var_review.ipynb)은 2014.01~2022.08만 사용한다. 2018·2019·2020년 8월마다 24개월을 한 번에 예측한다. 결과는 results/var_review/에 표 13개와 그림 2개로 저장하며 기존 summary.csv를 덮어쓰지 않는다.
-- scores는 원점별 MASE, 안정성, 12시차 다변량 잔차 검정, rolling은 세 원점 평균, by_disease는 질환별 오차다. actual은 실제 방역 일정을 사용한 사후 조건부 비교다. hold는 원점 시점 상태 유지, omit은 방역 변수 제외다. 세 경우 모두 실제 월~토 비공휴일 수에 조건부다.
-- stationarity와 johansen에서 I(1) 근거 및 공적분 순위를 확인한다. 보수적인 실행 기준으로 네 계열 모두 수준 ADF 비기각·KPSS 기각·구조 변화 허용 단위근 검정 비기각, 1차 차분 ADF 기각·KPSS 비기각, 시차 1~5에서 동일한 1~3 순위를 요구한다. 조건이 맞는 원점에서만 VECM을 적합한다. 세 원점 미만이면 평균을 비운다.
-- roots, lb, granger, fevd24, fevd_range, girf로 해석의 제약을 확인한다. 안정성과 잔차 진단을 통과해도 인과관계가 입증되지는 않는다. loss_gap과 paired는 기준 대비 차이다. 두 비중첩 검증창으로 통계적 우월성을 주장할 수 없다.
-- 테스트는 저장소 루트에서 `python -m pytest -q tests/test_var_review.py`로 실행한다. 합성 자료로 평가 기간 격리, 정책 시나리오, FEVD 계산과 입력 오류를 확인한다.
-
-### 10번 검증과 보고 기준
-
-- 2020년 8월에 알 수 있었던 방역 상태를 유지한 hold로 계열별 대표를 고른다. actual은 검증 24개월 중 20개월에 방역을 적용한 사후 비교다. omit은 방역 변수를 제외하고 재적합한다. `13_policy_sensitivity.csv`의 best는 각 가정·계열 안의 최저 검증 MASE다. BIC 후보의 실제 차수는 lag 열에서 확인한다. 11번은 K0 수준 VARX와 무추세·감쇠추세 HWES를 대조한다. VARMAX는 10번에만 있다.
-- 진료일수는 월~토 중 비공휴일 수다. 공통 모듈은 `workdays = n_clinic_days - 25`로 변환한다. `n_workdays`는 월~금 기준 EDA 참고용이다. 모든 가정에서 실제 월~토 비공휴일 수를 쓰므로 당시에 미확정이었던 임시공휴일에는 조건부다.
-- 보조 롤링에서는 원점마다 BIC를 다시 계산한다. 테스트에서는 검증 시 선택한 차수를 고정하고 104개월로 계수를 다시 추정한다. 방역은 2022년 8월 시점의 해제 상태를 유지한다.
-- `15_mase_scales.csv`와 `summary.csv`에서 질환별 분모를 확인한다. 검증 80개월(68쌍), 테스트 104개월(92쌍)을 사용한다. 연차별 테스트도 전체 테스트와 분모가 같다. 방역기의 변동을 포함하면 분모가 커질 수 있다. 구간 간 MASE 하락만으로 개선을 판단하지 않는다.
-- 앞선 분석에서 테스트가 이미 공개되었으므로 방역 가정을 수정한 결과는 재분석으로 표시한다. 이전 실행 결과와 혼용하지 않도록 실행마다 별도 NHIS_RESULTS 경로 사용을 권장한다.
-
+- 방역 정책은 각 원점 상태를 유지한다. 전환 전 상수 열은 삭제하고, 실제 진료일수에 조건부로 예측한다. 13_policy_sensitivity.csv의 actual은 사후 비교, omit은 방역·감쇠를 제외한 재적합이다. best는 가정별 단순 최저 오차, 최종선정은 적격 기준을 반영한 결과다.
+- 1차 차분 VARX는 진료일수·방역·계절 항도 차분한다. K0은 분기, K1~4는 연간 푸리에 쌍 수다. 감쇠는 첫 방역 전환의 반감기를 3개월로 가정한다. 혼합 차분은 감기·눈병·천식에 계절 및 일반 차분을, 피부염에 계절 차분만 적용한다.
+- 원점마다 BIC를 다시 선택하고 104개월 재적합에도 같은 규칙을 적용한다. 10_input_tests.csv는 입력 검정, 10_candidates.csv는 원점별 안정성·잔차·오류, 13_selected.csv는 후보 전체와 선정 여부를 기록한다. 적격 조건은 80·104개월 진단과 세 원점 예측 완결성이다. 56·68개월 진단은 보조로 보고한다. 검증 평균 MASE가 최소인 후보를 선택하며 동률이면 롤링 평균을 쓴다. 지수평활에는 정상성 기준을 적용하지 않는다.
+- 검증과 테스트의 MASE 분모는 각각 80·104개월 이력의 전년 동월 절대차 평균이다. 연차별 분모도 104개월을 쓴다. 15_mase_scales.csv, 15_refit.csv, 15_predictions.csv와 report.md를 함께 확인한다. 95% 구간은 달력·모수 고정 조건이며 VAR은 역차분 후 공분산을 누적한다. 계절차분 VARMA는 첫 12개월만 구간을 제공한다.
+- 7-3의 K0~3 수준 대조군과 8장의 선정 모형은 구분한다. FEVD는 12개월 시계의 24가지 변수 순서다. 자기상관이 남으면 충격반응과 선행 관계는 탐색적 결과다. 적격 VAR·VARX가 없으면 8장을 건너뛰고 나머지 평가를 계속한다.
+- 기존 평가 기간을 이미 확인했고 차분·푸리에 후보도 앞 104개월에서 탐색했다. 검증창은 겹치며 독립적인 성능 확인에는 새 기간이 필요하다. 합성 자료 검사는 `python -m pytest -q tests/test_nhis_mv.py tests/test_var_review.py tests/test_mv_pipeline.py`로 실행한다.
 
 ## 질환별 SARIMAX 재현 · 공통 1~11장
 
@@ -209,3 +201,4 @@ docker build -t nhis-ts . && docker run --rm nhis-ts   # 컨테이너에서 전�
 5. 결과는 results/sarimax_runs/<UTC 실행시각>/<질환 slug>/에 저장된다. 팀 취합 시 질환별로 검토한 실행 한 건씩만 사용한다. 진단 통과와 기준 대비 개선을 구분하고 테스트를 바탕으로 재선정하지 않는다.
 
 공통 실행 함수는 src/nhis_disease.py에 있다. 저장소 루트에서 `python -m pytest -q tests/test_nhis_disease.py`로 노트북 구조, 방역 상태 고정, 외생 열, 예측 날짜를 점검한다.
+
