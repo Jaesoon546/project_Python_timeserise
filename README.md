@@ -192,17 +192,19 @@ docker build -t nhis-ts . && docker run --rm nhis-ts   # 컨테이너에서 전�
 
 ## 질환별 SARIMAX 재현 · 공통 1~11장
 
-| 질환 | 공용 Jupyter 노트북 | 재현 후보 | 계절 표현 |
+| 질환 | 공용 Jupyter 노트북 | 후보 차수 | 계절 표현 |
 |---|---|---|---|
 | 감기 | [cold.ipynb](notebooks/sarimax/cold.ipynb) | (0,1,2)(1,0,0)₁₂ | 분기 더미와 계절 AR |
-| 눈병 | [eye.ipynb](notebooks/sarimax/eye.ipynb) | (0,1,2)(0,1,1)₁₂ | 계절 차분과 계절 MA |
+| 눈병 | [eye.ipynb](notebooks/sarimax/eye.ipynb) | (p,1,q)(0,1,1)₁₂ | 계절 차분과 계절 MA |
 | 천식 | [asthma.ipynb](notebooks/sarimax/asthma.ipynb) | (0,1,3)(1,0,0)₁₂ | 분기 더미와 계절 AR |
-| 피부염 | [dermatitis.ipynb](notebooks/sarimax/dermatitis.ipynb) | (0,1,3)(1,0,0)₁₂ | 분기 더미와 계절 AR |
+| 피부염 | [dermatitis.ipynb](notebooks/sarimax/dermatitis.ipynb) | (p,1,q) | 분기 더미와 계절 AR 또는 연간 푸리에 K=1~3 |
 
 1. 저장소 전체를 동기화한다. 각자 표의 노트북 하나만 열고 커널을 재시작한 뒤 전체 실행한다. 공용 서버에서는 LOCAL_CSV를 None으로 둔다. 개인 환경에서는 CSV 경로를 지정한다.
 2. 1~6장에서 검증·집계, EDA, STL, 80/24/24개월 분할, ADF·KPSS, ACF·PACF를 확인한다. 전체 기간 EDA는 설명용이다.
-3. 7장에서 기존 후보와 고정 후보를 비교한다. 고정 후보는 앞선 104개월 탐색에서 확인한 설정이다. 공통 함수의 기본 적합과 달리 정상성·가역성 제약을 켠다. 계절 차분 모형의 분기 더미 중복은 제외한다. 검증 MASE 최소 적격 후보와 고정 모형을 구분한다.
-4. 8장에서 고정 모형만 104개월로 재적합해 24개월을 한 번에 예측하고 계절 나이브 및 음이항 회귀와 비교한다. 9장은 처음 13개 잔차를 제외하고 진단한다. 10~11장에서 summary.csv와 report.md를 확인한다.
+3. 감기·천식은 기존 고정 사양을 재현한다. 눈병·피부염은 7장에서 공통 비교표와 별도로 `src/nhis_selection.py`의 후보를 평가한다. p와 q는 각각 0~2와 0~3이고 합은 1~3이다. 눈병 8개, 피부염 32개에 기존 사양이 포함된다.
+   - 세 원점에서 수렴하고 24개월 예측과 MASE가 유효해야 한다. 80개월과 104개월 모두 ADF p<0.05, KPSS p≥0.05, AR·MA 근 절댓값>1.000001(해당 항이 있는 경우), 잔차 LB12·24 및 JB p≥0.05를 요구한다. 방역은 원점 상태를 유지한다.
+   - 09_selection.csv에서 제외 사유와 원점별 점수를 확인한다. 적격 후보 중 검증 MASE 최소, 동률이면 세 원점 평균 최소를 선택한다. 전원 탈락 시 테스트를 보류한다. 후보군 구성과 진단에 104개월을 사용한 탐색이며 다중 비교 보정은 하지 않았다.
+4. 8장에서 선정 모형을 104개월로 재적합해 24개월을 한 번에 예측하고 계절 나이브 및 음이항 회귀와 비교한다. 9장은 처음 13개 잔차를 제외하고 진단한다. 10~11장에서 summary.csv와 report.md를 확인한다.
 5. 결과는 results/sarimax_runs/<UTC 실행시각>/<질환 slug>/에 저장된다. 팀 취합 시 질환별로 검토한 실행 한 건씩만 사용한다. 진단 통과와 기준 대비 개선을 구분하고 테스트를 바탕으로 재선정하지 않는다.
 
 공통 실행 함수는 src/nhis_disease.py에 있다. 저장소 루트에서 `python -m pytest -q tests/test_nhis_disease.py`로 노트북 구조, 방역 상태 고정, 외생 열, 예측 날짜를 점검한다.
