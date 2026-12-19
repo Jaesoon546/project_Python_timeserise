@@ -36,5 +36,15 @@ def test_refit_failure_excluded(fake_df, monkeypatch):
     monkeypatch.setattr(nd, "fit", lambda *args: (None, ""))
     monkeypatch.setattr(nd, "diagnostics", lambda *args: {"종합 통과": False})
     table = ns.screen("눈병", y, m)
-    assert len(table) == 8 and not table["적격"].any()
+    assert len(table) == 40 and not table["적격"].any()
     assert table["제외 사유"].eq("104개월 진단").all()
+
+
+def test_eye_sparse_orders_only():
+    eye = [c for c, _ in ns.candidates("눈병")]
+    skin = [c for c, _ in ns.candidates("피부염")]
+    assert len({c.name for c in eye}) == len(eye) == 40
+    assert len(skin) == 32 and all(isinstance(c.order[0], int) for c in skin)
+    assert all(c.seasonal_order == (0, 1, 1, 12) for c in eye)
+    assert any(c.order == ([1, 2, 6], 1, 0) for c in eye)
+    assert any(c.order == (2, 1, 1) for c in eye)
