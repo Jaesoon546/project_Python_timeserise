@@ -532,7 +532,8 @@ def adf_kpss(s: pd.Series, regression: str = "c", alpha: float = STATIONARY_ALPH
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")      # KPSS p값 표 범위 밖 경고
         p_kpss = float(kpss(s, regression=regression, nlags="auto")[1])
-    return {"ADF p": p_adf, "KPSS p": p_kpss, "정상": bool(p_adf < alpha and p_kpss >= alpha)}
+    return {"ADF p": p_adf, "KPSS p": p_kpss, "정상": bool(p_adf < alpha and p_kpss >= alpha),
+            "판정": _judge(p_adf, p_kpss)}
 
 
 def _arma_df(res) -> int:
@@ -553,7 +554,8 @@ def sarimax_diagnostics(res, cand: Candidate, z: pd.Series, X: pd.DataFrame | No
     2) AR 근: 계절 AR 을 포함한 AR 다항식 근의 최소 절댓값 > 1 (단위원 밖) 이면 정상.
        enforce_stationarity=False 로 적합하므로 따로 확인해야 한다. AR 항이 없으면 통과.
     3) 잔차 Ljung–Box(12·24): 남은 자기상관 표시용 (선택 기준 아님).
-    정상성 통과 = 1) 과 2) 모두 만족.
+    정상성 통과 = 1) 과 2) 모두 만족. AR 항이 없으면 'AR 최소근' 은 NaN 이고 2) 는 자동 통과다.
+    '입력 판정' 은 ADF·KPSS 결과를 글로 적은 것 (일치/엇갈림): 불통과 이유를 보고서에 적을 때 쓴다.
     """
     d, D, per = cand.order[1], cand.seasonal_order[1], cand.seasonal_order[3]
     u = z.astype(float).copy()
@@ -573,7 +575,8 @@ def sarimax_diagnostics(res, cand: Candidate, z: pd.Series, X: pd.DataFrame | No
     r = pd.Series(np.asarray(res.resid), index=z.index).iloc[max(skip, 1):]
     from statsmodels.stats.diagnostic import acorr_ljungbox
     lb = acorr_ljungbox(r, lags=list(lags), model_df=_arma_df(res))["lb_pvalue"].values
-    return {"입력 ADF p": test["ADF p"], "입력 KPSS p": test["KPSS p"], "AR 최소근": min_root,
+    return {"입력 ADF p": test["ADF p"], "입력 KPSS p": test["KPSS p"], "입력 판정": test["판정"],
+            "AR 항 수": int(roots.size), "AR 최소근": min_root,
             **{f"LB{l} p": float(v) for l, v in zip(lags, lb)},
             "정상성 통과": bool(test["정상"] and ar_ok)}
 
@@ -588,7 +591,8 @@ def negbin_diagnostics(res, lags=(12, 24), alpha: float = STATIONARY_ALPHA) -> d
     r = pd.Series(np.asarray(res.resid_pearson))
     test = adf_kpss(r, "c", alpha)
     lb = acorr_ljungbox(r, lags=list(lags))["lb_pvalue"].values
-    return {"입력 ADF p": test["ADF p"], "입력 KPSS p": test["KPSS p"], "AR 최소근": np.nan,
+    return {"입력 ADF p": test["ADF p"], "입력 KPSS p": test["KPSS p"], "입력 판정": test["판정"],
+            "AR 항 수": 0, "AR 최소근": np.nan,
             **{f"LB{l} p": float(v) for l, v in zip(lags, lb)}, "정상성 통과": test["정상"]}
 
 
