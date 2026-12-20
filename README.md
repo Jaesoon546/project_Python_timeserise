@@ -27,7 +27,13 @@ pip install -r requirements-lock.txt
 python scripts/run_sample.py        # 또는 make sample, 약 15초
 ```
 
-`tests/sample_monthly.csv`는 `src/synthetic.py`로 만든 **합성** 월별 자료(128개월, 실제 진료건수와 무관)다. 스크립트는 이 파일이 생성기 결과와 같은지 먼저 대조한 뒤 ① 80·24·24 분할 ② 12번 비교(4원점, 상태공간 VARMAX 제외) ③ 저장 경로로 MASE 재계산 ④ 13·14번 2변량 고정 사양 3원점 예측 ⑤ 경계 입력 5종 거부를 실행하고, `results/sample/`에 CSV와 `manifest.json`(버전·SHA-256)을 남긴다. 마지막 줄이 `PASS`면 성공이다. 실제 자료는 `--csv 경로`로 지정한다.
+`tests/sample_monthly.csv`는 `src/synthetic.py`로 만든 **합성** 월별 자료(128개월, 실제 진료건수와 무관)다. 스크립트는 이 파일이 생성기 결과와 같은지 먼저 대조한 뒤 ① 80·24·24 분할 ② 12번 비교(4원점, 상태공간 VARMAX 제외) ③ 저장 경로로 MASE 재계산 ④ 13·14번 2변량 고정 사양 3원점 예측 ⑤ 경계 입력 5종 거부를 실행하고, `results/sample/`에 CSV와 `manifest.json`(버전·SHA-256)을 남긴다. 실제 자료는 `--csv 경로 --out results/actual`로 지정한다. 실행에 걸리는 시간은 환경에 따라 달라진다.
+
+- `PASS`는 5개 모형 × 4질환 × 4원점의 MASE 80건을 대조하고 두 조합 예측 12건과 오류 사례 5건을 확인한 경우다.
+- `PASS_WITH_WARNINGS`는 일부 적합이 제외된 상태다. 남은 원점도 검산한다. manifest.json의 skipped와 pairs_ok, diagnostics.csv와 pairs.csv의 사유를 확인한다.
+- `FAIL`은 필수 기준 누락, 경로 불일치 또는 실행 오류다. 종료 코드는 0이 아니다. RUNNING 상태나 이전 실행의 파일은 제출에 쓰지 않는다.
+- 보고서 3·6장에 사용한 STL.csv와 ACF_PACF.csv는 최초 80개월로 계산한다. levels.csv는 104개월 추이, annual.csv는 2022년 8월 원점의 연차별 MASE와 같은 질환·연차의 계절 나이브 대비 개선율이다. 기준 오차 0이면 개선율은 공란이다. 합성 자료는 실행 확인에만 쓴다.
+- 이 명령은 상태공간 VARMAX, 999회 모의 검정과 중첩 평가를 생략한다. 전체 절차는 [공통 검증 안내](docs/team_audit.md)를 따른다.
 
 ## 폴더 구성
 
