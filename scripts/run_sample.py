@@ -5,7 +5,7 @@
 
 순서: 1 샘플 읽기·재생성 대조 → 2 80·24·24 분할 확인 → 3 12번 비교(ARX·VARX·HWES 등, 4원점)
 → 4 저장 경로로 MASE 재계산 → 5 13·14번 2변량 고정 사양 3원점 예측 → 6 경계 입력 거부 확인 → 7 저장·manifest.
-상태공간 VARMAX는 시간이 오래 걸려 생략한다(12번 노트북 RUN_STATE). 마지막 줄이 PASS로 시작하면 성공이다.
+상태공간 VARMAX는 시간이 오래 걸려 생략한다(12번 노트북 RUN_STATE). 일부 모형이 제외되면 PASS_WITH_WARNINGS를 표시한다.
 """
 import argparse
 import hashlib
@@ -72,7 +72,7 @@ def pair_forecasts(monthly):
                 pred = mp.pred_reduced(monthly.iloc[:n + 24], n, spec, lags)
                 y = monthly[pred.columns]
                 score, error = mase(y.iloc[:n], y.iloc[n:n + 24], pred), ""
-            except ValueError as exc:  # 안정성·예측 실패는 기록만 하고 다른 후보로 바꾸지 않는다
+            except (ValueError, np.linalg.LinAlgError, FloatingPointError) as exc:  # 안정성·예측 실패는 기록만 하고 다른 후보로 바꾸지 않는다
                 score, error = pd.Series(np.nan, index=cols), str(exc)
             for col in cols:
                 name = col.replace("진료건수", "")
@@ -114,13 +114,67 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--csv", help="전국 일별 CSV (없으면 합성 샘플)")
-    ap.add_argument("--out", default=str(ROOT / "results" / "sample"))
-    ap.add_argument("--write-sample", action="store_true", help="tests/sample_monthly.csv 다시 생성")
-    a = ap.parse_args(argv)
-    t0 = time.time()
+def report_tables(monthly, scores):
+    """Report 3 and 6 use training data only. Report 8.5 is descriptive."""
+    from statsmodels.tsa.seasonal import STL
+    from statsmodels.tsa.stattools import acf, pacf
+
+    levels = monthly[mc.COLS].iloc[:104]
+    parts, lag_rows = {}, []
+    for col in mc.COLS:
+        name = col.removesuffix("진료건수")
+        series = np.log1p(levels[col].iloc[:80])
+        fit = STL(series, period=12, robust=True).fit()
+        for component in ("observed", "trend", "seasonal", "resid"):
+            parts[f"{name}_{component}"] = getattr(fit, component)
+        change = series.diff().dropna()
+        for label, values in [("ACF", acf(change, nlags=24, fft=False)),
+                              ("PACF", pacf(change, nlags=24, method="ywm"))]:
+            lag_rows.append([name, label, *values[1:]])
+    annual = scores.loc[(scores["원점"] == "2022-08") & scores["모형"].isin(REPORT_MODELS)
+                        & scores["기간"].isin(["1년차", "2년차"]),
+                        ["질환", "기간", "모형", "MASE"]].copy()
+    keys = ["질환", "기간"]
+    base = annual.loc[annual.모형 == "전년동월", keys + ["MASE"]]
+    annual = annual.merge(base.rename(columns={"MASE": "기준"}), on=keys,
+                          how="left", validate="many_to_one")
+    annual["개선율(%)"] = (1 - annual.MASE / annual.기준.where(annual.기준 > 0)) * 100
+    return {"levels.csv": levels.reset_index(), "STL.csv": pd.DataFrame(parts).reset_index(),
+            "ACF_PACF.csv": pd.DataFrame(lag_rows, columns=["질환", "유형", *range(1, 25)]),
+            "annual.csv": annual}
+
+
+def validate_scores(monthly, tables):
+    from audit_evidence import ORIGINS
+
+    checked, skipped = 0, []
+    whole = tables["scores"].loc[tables["scores"]["기간"] == "전체"]
+    for col, name in zip(mc.COLS, mc.NAMES):
+        for model in REPORT_MODELS:
+            block = whole[(whole["질환"] == name) & (whole["모형"] == model)]
+            windows = tuple(n for n, date in ORIGINS.items() if date in block["원점"].values)
+            if len(block) != len(windows):
+                raise ValueError(f"{name} {model} 원점 중복 또는 범위 오류")
+            if model == "전년동월" and len(windows) != 4:
+                raise ValueError(f"{name} 기준 예측 누락")
+            for n, date in ORIGINS.items():
+                if n not in windows:
+                    skipped.append(f"{name} {model} {date}")
+            check_paths(tables["paths"], tables["scores"], monthly[col], model, name, windows)
+            checked += len(windows)
+    return checked, skipped
+
+
+def result_status(checked, pairs):
+    if len(pairs) != 12 or pairs.duplicated(["조합", "질환", "원점"]).any():
+        raise ValueError("2변량 평가 행 누락 또는 중복")
+    ok = pairs.오류.eq("")
+    if not np.isfinite(pairs.loc[ok, "MASE"]).all() or not ok.any():
+        raise ValueError("2변량 유효 점수 확인 실패")
+    return "PASS" if checked == 80 and ok.all() else "PASS_WITH_WARNINGS"
+
+
+def run(a, t0):
     if a.write_sample:
         sample_monthly().to_csv(SAMPLE, encoding="utf-8-sig")
         print(f"저장: {SAMPLE}")
@@ -131,17 +185,7 @@ def main(argv=None):
     print("2 분할: 학습 80 / 검증 24 / 테스트 24개월, 롤링 원점 56·68·80")
     edges = edge_cases(monthly)
     tables = mc.run(monthly, run_state=False, progress=lambda s: print("3 비교 원점", s))
-    checked, skipped = 0, []
-    whole = tables["scores"][tables["scores"]["기간"] == "전체"]
-    for col in mc.COLS:
-        name = col.replace("진료건수", "")
-        for model in REPORT_MODELS:
-            n = len(whole[(whole["질환"] == name) & (whole["모형"] == model)])
-            if n < 4:  # 수렴 실패 등으로 제외된 원점은 diagnostics에 사유가 남는다
-                skipped.append(f"{name} {model} {4 - n}원점")
-                continue
-            check_paths(tables["paths"], tables["scores"], monthly[col], model, name)
-            checked += 4
+    checked, skipped = validate_scores(monthly, tables)
     print(f"4 MASE 재계산 일치: {checked}건, 제외 기록: {', '.join(skipped) or '없음'}")
     pairs = pair_forecasts(monthly)
     print(f"5 2변량 고정 사양 예측: {pairs.MASE.notna().sum()}건 성공, {pairs.오류.ne('').sum()}건 실패 기록")
@@ -150,18 +194,41 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=True)
     files = {"summary.csv": tables["summary"], "scores.csv": tables["scores"], "paths.csv": tables["paths"],
              "pairs.csv": pairs, "edge_cases.csv": edges}
+    status = result_status(checked, pairs)
+    files["diagnostics.csv"] = tables["diagnostics"]
+    files.update(report_tables(monthly, tables["scores"]))
     for name, frame in files.items():
         frame.to_csv(out / name, index=False, encoding="utf-8-sig")
-    manifest = dict(source=source, seconds=round(time.time() - t0, 1), python=platform.python_version(),
+    manifest = dict(status=status, checked=checked, skipped=skipped,
+                    pairs_ok=int(pairs.오류.eq("").sum()), source=source, seconds=round(time.time() - t0, 1), python=platform.python_version(),
                     pandas=pd.__version__, numpy=np.__version__,
-                    inputs={"sample_monthly.csv": sha(SAMPLE)} if source == "sample" else {},
+                    inputs={"sample_monthly.csv": sha(SAMPLE)} if source == "sample" else {"monthly": hashlib.sha256(monthly.to_csv().encode()).hexdigest()},
                     code={p.name: sha(p) for p in sorted((ROOT / "src").glob("*.py"))},
                     outputs={name: sha(out / name) for name in files})
     (out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
-    msg = (f"PASS | {checked} MASE 재계산, 2변량 {len(pairs)}건, 경계 입력 {len(edges)}건 거부, "
+    msg = (f"{status} | {checked} MASE 재계산, 2변량 {manifest['pairs_ok']}/12건, 경계 입력 {len(edges)}건 거부, "
            f"{manifest['seconds']}초 → {out}")
     print(msg)
     return msg
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--csv", help="전국 일별 CSV (없으면 합성 샘플)")
+    ap.add_argument("--out", default=str(ROOT / "results" / "sample"))
+    ap.add_argument("--write-sample", action="store_true", help="tests/sample_monthly.csv 다시 생성")
+    a = ap.parse_args(argv)
+    t0 = time.time()
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    record = out / "manifest.json"
+    record.write_text(json.dumps({"status": "RUNNING"}), encoding="utf-8")
+    try:
+        return run(a, t0)
+    except Exception as exc:
+        record.write_text(json.dumps({"status": "FAIL", "error": type(exc).__name__}), encoding="utf-8")
+        print(f"FAIL | {type(exc).__name__}", file=sys.stderr)
+        raise
 
 
 if __name__ == "__main__":
