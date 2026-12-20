@@ -4,6 +4,22 @@
 **감기 · 눈병 · 천식 · 피부염** 의 계절성, 진료일수·공휴일 효과, 구조 변화를 분석하고 **24개월 앞 예측** 성능을 비교한다.
 네 명의 질환 담당자가 **같은 템플릿, 같은 분할, 같은 지표**로 작업하고 팀장이 결과를 합친다.
 
+
+## 팀 공통 검증과 다변량 분석
+
+[10단계 제출 기준과 실행 방법](docs/team_audit.md)에서 질환별 결과 연결, 검증 지표, 실패 처리와 100점 평가 증빙을 확인한다.
+
+| 실행본 | 목적 | 확인할 결과 |
+|---|---|---|
+| [10번](notebooks/10_var_varmax_es.ipynb) | 초기 후보와 11번 검토 통합 | 13_selected, 15_predictions, 15_test |
+| [12번](notebooks/12_multivariate_comparison.ipynb) | 4변량 비교 및 계수 축소 | paths, scores, diagnostics, search_counts, shrink_counts |
+| [13번](notebooks/13_cold_eye.ipynb) | 감기·눈병 희소 VARX | eligible_cv, ranking, sensitivity |
+| [14번](notebooks/14_cold_asthma.ipynb) | 감기·천식 베이지안 VARX | eligible_cv, ranking, sensitivity |
+
+공용 서버의 저장소 루트에서 `python scripts/audit_project.py --profile all`로 네 실행본을 순차 검증한다. 두 조합만 다시 확인할 때는 `--profile pairs`를 쓴다. 13·14번은 고정 사양 재검증이며 별도로 원점별 후보 선택 민감도를 계산한다. 결과는 results/audit 아래에 저장한다.
+
+초기 잔차 상관 → 계절·방역·시차 확장 → 계수 축소 → 두 질환씩 분리 → 단독 ARX 비교 순으로 검토했다. 두 조합은 관계 분석용으로 유지한다. 감기 단독 모형 교체는 보류했다.
+
 ## 폴더 구성
 
 ```
