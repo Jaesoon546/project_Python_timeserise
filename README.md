@@ -24,23 +24,37 @@
 
 ```
 project_Python_timeserise/
-├── notebooks/00_template.ipynb   # 공통 분석 템플릿 (DISEASE 한 줄만 바꿔서 사용, 실행 결과 없이 보관)
-├── notebooks/10_var_varmax_es.ipynb  # 4개 질환 동시 분석: VAR·VARMA·VARMAX·SES·HWES (팀장)
+├── notebooks/
+│   ├── 00_template.ipynb            # 공통 분석 템플릿 (DISEASE 한 줄만 바꿔서 사용, 실행 결과 없이 보관)
+│   ├── 10_var_varmax_es.ipynb       # 4개 질환 동시 분석: VAR·VARMA·VARMAX·SES·HWES (11번 검토 통합)
+│   ├── 11_var_review.ipynb          # 10번으로 이동 안내만 남김
+│   ├── 12_multivariate_comparison.ipynb  # 4변량 ARX·VARX 비교, 사양 탐색, 계수 축소
+│   ├── 13_cold_eye.ipynb            # 감기·눈병 희소 VARX
+│   ├── 14_cold_asthma.ipynb         # 감기·천식 베이지안 VARX
+│   ├── NHIS_SARIMAX_check.ipynb     # 질환별 SARIMAX 점검
+│   └── sarimax/{cold,eye,asthma,dermatitis}.ipynb  # 질환별 SARIMAX 1~11장
 ├── src/
-│   ├── nhis_ts.py                # 공통 상수·함수 (검증, 월별 집계, 분할, 외생변수, 지표, 예측, 롤링 원점 검증, 검정, 저장)
-│   ├── nhis_mv.py                # 다변량·지수평활 (VAR/VARX, VARMA/VARMAX, SES/HWES, 차분 역변환)
-│   ├── mv_pipeline.py            # 원점별 후보 검정, 선정, 역차분과 예측구간
-│   ├── var_review.py             # 7-3 심화 검정
-│   └── synthetic.py              # 테스트용 합성 데이터 (실제 테이블과 같은 24열)
+│   ├── nhis_ts.py                   # 공통 상수·함수 (검증, 월별 집계, 분할, 외생변수, 지표, 롤링 원점, 검정, 저장)
+│   ├── nhis_mv.py                   # 다변량·지수평활 (VAR/VARX, VARMA/VARMAX, SES/HWES, 진단)
+│   ├── mv_pipeline.py               # 10번: 원점별 후보 검정, 선정, 역차분과 예측구간
+│   ├── var_review.py                # 10번 7-3 심화 검정
+│   ├── mv_comparison.py             # 12번: 질환별 단변량·다변량 비교
+│   ├── mv_search.py, mv_shrink.py   # 12번: 사양 탐색, 희소·베이지안·제한 축소
+│   ├── mv_pairs.py, mv_pair_mc.py, pair_audit.py  # 13·14번: 2변량 적합, 모의 검정, 검산
+│   ├── rolling_audit.py, audit_evidence.py        # 중첩 시계열 검증, 팀원 결과 검산
+│   ├── nhis_disease.py, nhis_selection.py, nhis_eye.py  # 질환별 SARIMAX 공통 실행·후보
+│   └── synthetic.py                 # 테스트용 합성 데이터 (실제 테이블과 같은 24열)
 ├── scripts/
-│   ├── run_notebook.py           # 템플릿을 질환별로 처음부터 끝까지 실행
-│   └── make_synthetic_data.py    # 합성 데이터 CSV 생성
-├── tests/                        # pytest (단위 테스트 + 노트북 전체 실행 스모크 테스트)
-├── docs/report_template.md       # 질환별 보고서 작성 양식 (4차 형식)
-├── results/<slug>/               # 실행 시 자동 생성 (저장소에는 올리지 않음)
-├── requirements.txt              # 최소 버전 / requirements-lock.txt: 검증한 정확한 버전
+│   ├── run_notebook.py              # 템플릿을 질환별로 처음부터 끝까지 실행
+│   ├── run_cells.py                 # 노트북 코드 셀을 별도 프로세스에서 순차 실행
+│   ├── audit_project.py             # 10·12·13·14번과 팀원 노트북 일괄 검증 (docs/team_audit.md)
+│   └── make_synthetic_data.py       # 합성 데이터 CSV 생성
+├── tests/                           # pytest (단위 테스트 + 노트북 전체 실행 스모크 테스트)
+├── docs/                            # report_template, team_audit, bivariate, mv_search, mv_shrink, eye_methods
+├── results/                         # 실행 시 자동 생성 (저장소에는 올리지 않음)
+├── requirements.txt                 # 최소 버전 / requirements-lock.txt: 검증한 정확한 버전
 ├── Dockerfile, Makefile, pyproject.toml, .github/workflows/tests.yml
-└── SECURITY.md                   # 공개 저장소 보안 규칙
+└── SECURITY.md                      # 공개 저장소 보안 규칙
 ```
 
 | 질환 | DISEASE | 대상 열 | EDA 전용 구간 열 | 결과 폴더 |
