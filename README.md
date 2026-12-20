@@ -20,6 +20,15 @@
 
 초기 잔차 상관 → 계절·방역·시차 확장 → 계수 축소 → 두 질환씩 분리 → 단독 ARX 비교 순으로 검토했다. 두 조합은 관계 분석용으로 유지한다. 감기 단독 모형 교체는 보류했다.
 
+## 샘플 자료로 바로 실행하기 (서버 자료 없이)
+
+```bash
+pip install -r requirements-lock.txt
+python scripts/run_sample.py        # 또는 make sample, 약 15초
+```
+
+`tests/sample_monthly.csv`는 `src/synthetic.py`로 만든 **합성** 월별 자료(128개월, 실제 진료건수와 무관)다. 스크립트는 이 파일이 생성기 결과와 같은지 먼저 대조한 뒤 ① 80·24·24 분할 ② 12번 비교(4원점, 상태공간 VARMAX 제외) ③ 저장 경로로 MASE 재계산 ④ 13·14번 2변량 고정 사양 3원점 예측 ⑤ 경계 입력 5종 거부를 실행하고, `results/sample/`에 CSV와 `manifest.json`(버전·SHA-256)을 남긴다. 마지막 줄이 `PASS`면 성공이다. 실제 자료는 `--csv 경로`로 지정한다.
+
 ## 폴더 구성
 
 ```
@@ -48,8 +57,9 @@ project_Python_timeserise/
 │   ├── run_notebook.py              # 템플릿을 질환별로 처음부터 끝까지 실행
 │   ├── run_cells.py                 # 노트북 코드 셀을 별도 프로세스에서 순차 실행
 │   ├── audit_project.py             # 10·12·13·14번과 팀원 노트북 일괄 검증 (docs/team_audit.md)
+│   ├── run_sample.py                # 합성 샘플로 다변량 흐름 전체 실행·검산 (make sample)
 │   └── make_synthetic_data.py       # 합성 데이터 CSV 생성
-├── tests/                           # pytest (단위 테스트 + 노트북 전체 실행 스모크 테스트)
+├── tests/                           # pytest (단위·경계 입력 테스트, 노트북 스모크) + sample_monthly.csv(합성)
 ├── docs/                            # report_template, team_audit, bivariate, mv_search, mv_shrink, eye_methods
 ├── results/                         # 실행 시 자동 생성 (저장소에는 올리지 않음)
 ├── requirements.txt                 # 최소 버전 / requirements-lock.txt: 검증한 정확한 버전

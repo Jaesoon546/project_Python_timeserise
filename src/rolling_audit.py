@@ -4,6 +4,27 @@ import pandas as pd
 
 
 def mase(train, actual, predicted):
+    """MASE per column. Scale = mean |12-month difference| of the training data only.
+
+    Rejects inputs that would silently give a wrong score: empty or duplicated periods,
+    training rows on or after the first forecast month (leakage), fewer than 13 training
+    months, and missing or negative actual values.
+    """
+    if not isinstance(train, pd.DataFrame) or not isinstance(actual, pd.DataFrame):
+        raise ValueError("train and actual must be DataFrames")
+    if actual.empty or len(train) < 13:
+        raise ValueError("empty horizon or fewer than 13 training months")
+    if not (train.index.is_unique and actual.index.is_unique):
+        raise ValueError("duplicate month")
+    if not (train.index.is_monotonic_increasing and actual.index.is_monotonic_increasing):
+        raise ValueError("unsorted dates")
+    if train.index[-1] >= actual.index[0]:
+        raise ValueError("training data overlaps forecast period")
+    if not train.columns.equals(actual.columns):
+        raise ValueError("train columns")
+    truth = actual.to_numpy(dtype=float)
+    if not np.isfinite(truth).all() or (truth < 0).any():
+        raise ValueError("nonfinite or negative actual")
     if not isinstance(predicted, pd.DataFrame) or not predicted.index.equals(actual.index):
         raise ValueError("forecast dates")
     if not predicted.columns.equals(actual.columns):
