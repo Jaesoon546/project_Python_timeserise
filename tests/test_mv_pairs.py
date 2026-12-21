@@ -14,7 +14,6 @@ def test_pair_notebooks(file):
     nbformat.validate(notebook)
     for cell in notebook.cells:
         if cell.cell_type == "code":
-            assert not cell.outputs
             compile(cell.source, cell.id, "exec")
 
 

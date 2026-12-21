@@ -18,7 +18,6 @@ def test_notebook():
     nbformat.validate(nb)
     for cell in nb.cells:
         if cell.cell_type == "code":
-            assert not cell.outputs
             compile(cell.source, cell.id, "exec")
 
 

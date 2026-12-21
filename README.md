@@ -17,6 +17,8 @@
 | 다변량·지수평활 (팀장) | [10번](notebooks/10_var_varmax_es.ipynb), [12번](notebooks/12_multivariate_comparison.ipynb) | `results/multivariate/`, `results/mv_comparison/` |
 | 질병 간 관계 | [13번](notebooks/13_cold_eye.ipynb), [14번](notebooks/14_cold_asthma.ipynb) | `results/audit/` |
 
+8개 노트북에는 2026-12-21 공용 서버에서 커널 재시작 후 위에서부터 한 번에 실행한 결과가 저장되어 있다(통합표 `summary_20261221T072152_580242Z`). 공개 저장소이므로 출력의 서버 작업 경로는 `<저장소>`로 바꿨고, `tests/test_notebook_outputs.py`가 실행 순서, 오류 출력, 서버 경로·접속 정보 노출을 검사한다. 다시 실행해 올릴 때도 같은 규칙을 따른다.
+
 질환별 실행본 4개는 모두 `src/disease_stages.py`의 같은 10단계(`Analysis`)를 호출하며, 담당별 차이는 `src/disease_review.py`의 `specs()` 후보 목록에만 있다. 실행 방법·산출 파일·검산 명령은 [질병담당 안내](notebooks/disease_review/README.md)에 있다.
 
 ## 공용 서버에서 실행하기
