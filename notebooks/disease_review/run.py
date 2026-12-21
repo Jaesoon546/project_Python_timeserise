@@ -54,6 +54,12 @@ def verify(folder, disease):
     )
     paths = read("08_forecast")
     metrics = read("08_metrics")
+    if (folder / "08_test_rolling.csv").is_file():  # 보조 테스트 도입(12/21) 이전 실행은 건너뛴다
+        rolling = read("08_test_rolling")
+        first = rolling[(rolling.학습 == 104) & (rolling.모형 == rv.BASE)].MASE
+        main = metrics[(metrics.모형 == rv.BASE) & (metrics.기간 == "전체")].MASE
+        if len(first) != 1 or len(main) != 1 or not np.isclose(first.iloc[0], main.iloc[0]):
+            raise ValueError("보조 테스트 104개월 행과 본 테스트 불일치")
     # 결과에 관계없이 예측 달력과 전년동월 기준을 먼저 검산한다.
     if not pd.to_datetime(paths.index).equals(
         pd.date_range("2022-09", periods=24, freq="MS")

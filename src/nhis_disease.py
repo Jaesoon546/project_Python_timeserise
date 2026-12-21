@@ -64,10 +64,11 @@ def diagnostics(res, train, x, candidate):
 
 def forecast(res, x):
     last = res.model.data.row_labels[-1]
-    expected = pd.date_range(last + pd.offsets.MonthBegin(), periods=24, freq="MS")
+    steps = len(x) if 1 <= len(x) <= 24 else 24
+    expected = pd.date_range(last + pd.offsets.MonthBegin(), periods=steps, freq="MS")
     if not x.index.equals(expected):
-        raise ValueError("예측 원점 다음 달부터 24개월 연속이어야 합니다.")
-    fc = res.get_forecast(steps=24, exog=x)
+        raise ValueError("예측 원점 다음 달부터 1~24개월 연속이어야 합니다.")
+    fc = res.get_forecast(steps=steps, exog=x)
     ci = np.asarray(fc.conf_int(alpha=.05))
     table = pd.DataFrame({"pred": np.asarray(fc.predicted_mean),
                           "lower": ci[:, 0], "upper": ci[:, 1]}, index=expected)

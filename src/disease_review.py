@@ -17,6 +17,8 @@ SEASON = 12
 BASE = "전년동월"
 REF = "12번 고정"
 ORIGINS = (56, 68, 80)
+# 보조 테스트 원점: 사양을 고정한 채 104개월 이후 6개월마다 재적합해 남은 기간을 예측한다.
+TEST_ORIGINS = (104, 110, 116, 122)
 CAL = ["n_days", "n_clinic_days", "covid_days"]
 OWNERS = {
     "감기": "감기담당",
@@ -145,14 +147,16 @@ def optimizer_gap(r):
     return gap
 
 
-def fit(s, y, cal):
+def fit(s, y, cal, horizon=24):
     n = len(y)
     idx = cal.index[n:]
     if (
-        n not in (*ORIGINS, 104)
-        or len(idx) != 24
+        n not in (*ORIGINS, *TEST_ORIGINS)
+        or len(idx) != horizon
+        or (n < 104 and horizon != 24)
+        or not 1 <= horizon <= 24
         or not y.index.equals(cal.index[:n])
-        or not cal.index.equals(pd.date_range("2014-01", periods=n + 24, freq="MS"))
+        or not cal.index.equals(pd.date_range("2014-01", periods=n + horizon, freq="MS"))
     ):
         raise ValueError("원점·예측월 오류")
     if s.kind == "naive":
@@ -167,7 +171,7 @@ def fit(s, y, cal):
         ).fit()
         if not r.mle_retvals.success:
             raise ValueError("HWES 미수렴")
-        return np.expm1(r.forecast(24)), {}, None
+        return np.expm1(r.forecast(horizon)), {}, None
     c = nt.Candidate(s.name, s.order, s.season, True)
     x = features(s, cal, n, c)
     a, b = x.iloc[:n], x.iloc[n:]
@@ -339,6 +343,44 @@ def freeze(d, dev, calendar, cv):
     eligible = tab.index[tab.최종적격]
     winner = eligible[0] if len(eligible) else None
     return tab, diag, fitted, winner
+
+
+def rolling_test(d, y, calendar, winner):
+    """보조 테스트. 선정 사양을 바꾸지 않고 104·110·116·122개월에서 재적합해 남은 달을 예측한다.
+
+    104개월 행은 본 테스트(24개월)와 같다. 이후 원점은 예측 기간이 18·12·6개월로 짧아지며
+    MASE 분모는 각 원점 이전 자료의 전년 동월 절대차 평균이다. 평균은 원점 간 단순 평균이다.
+    """
+    if len(y) != 128 or len(calendar) != 128 or list(calendar.columns) != CAL:
+        raise ValueError("보조 테스트에는 128개월 목표값과 달력이 필요")
+    names = [name for name in dict.fromkeys([BASE, REF, winner]) if name]
+    lookup = {s.name: s for s in specs(d)}
+    rows = []
+    for n in TEST_ORIGINS:
+        h = len(y) - n
+        actual = y.iloc[n:]
+        for name in names:
+            row = dict(질환=d, 모형=name, 학습=n, 원점=f"{y.index[n - 1]:%Y-%m}", 예측개월=h)
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    p, _, _ = fit(lookup[name], y.iloc[:n], calendar.iloc[: n + h], horizon=h)
+                p = pd.Series(np.asarray(p, dtype=float), index=actual.index)
+                if not np.isfinite(p).all() or (p < 0).any():
+                    raise ValueError("예측값 오류")
+                row.update(nt.metrics(actual, p, y.iloc[:n]))
+            except ERRORS as ex:
+                row.update(MASE=np.nan, 오류=str(ex))
+            rows.append(row)
+    table = pd.DataFrame(rows)
+    pivot = table.pivot(index="모형", columns="원점", values="MASE")
+    if BASE in pivot.index:
+        better = pivot.lt(pivot.loc[BASE]).where(pivot.notna())
+        table["전년동월보다 작음"] = [
+            bool(better.at[r.모형, r.원점]) if pd.notna(better.at[r.모형, r.원점]) else None
+            for r in table.itertuples()
+        ]
+    return table
 
 
 def evaluate(d, y, fitted, winner):
