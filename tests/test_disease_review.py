@@ -116,6 +116,18 @@ class Checks(unittest.TestCase):
         self.assertIn("원점 실패", row["탈락사유"])
         self.assertNotIn(rv.BASE + ":", row["탈락사유"])
 
+    def test_optimizer_gap(self):
+        from types import SimpleNamespace as NS
+
+        def result(llf, alt_llf, converged=True):
+            alt = NS(llf=alt_llf, mle_retvals={"converged": converged})
+            return NS(llf=llf, model=NS(fit=lambda **kw: alt))
+
+        self.assertAlmostEqual(rv.optimizer_gap(result(10.0, 10.01)), 0.01)
+        for bad in [result(10.0, 10.2), result(10.0, 10.0, False), result(10.0, np.nan)]:
+            with self.assertRaises(ValueError):
+                rv.optimizer_gap(bad)
+
     def test_role_labels(self):
         for disease, role in rv.OWNERS.items():
             self.assertEqual(role, disease + "담당")

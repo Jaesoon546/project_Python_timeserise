@@ -25,6 +25,9 @@ OWNERS = {
     "눈병": "눈병담당",
 }
 ERRORS = (ValueError, RuntimeError, ArithmeticError, np.linalg.LinAlgError)
+# 같은 사양을 Powell로 다시 적합했을 때 허용하는 로그우도 차이. 실행 환경마다
+# 최적점이 달라지는 사양(우도가 평평하거나 MA 근이 경계에 붙은 경우)을 걸러낸다.
+LLF_TOL = 0.05
 
 
 @dataclass
@@ -131,6 +134,17 @@ def features(s, cal, n, c):
     return x.loc[:, x.iloc[:n].nunique() > 1]
 
 
+def optimizer_gap(r):
+    """L-BFGS 해를 Powell로 다시 구해 로그우도가 같은 최적점인지 확인한다."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        alt = r.model.fit(method="powell", maxiter=2000, disp=False)
+    gap = abs(float(alt.llf) - float(r.llf))
+    if not alt.mle_retvals.get("converged", False) or not np.isfinite(gap) or gap > LLF_TOL:
+        raise ValueError(f"최적화 불안정 · L-BFGS와 Powell 로그우도 차이 {gap:.3f} > {LLF_TOL}")
+    return gap
+
+
 def fit(s, y, cal):
     n = len(y)
     idx = cal.index[n:]
@@ -163,9 +177,11 @@ def fit(s, y, cal):
             raise ValueError("음이항 미수렴")
         return nt.predict_negbin(r, idx, b), nt.negbin_diagnostics(r), None
     c.use_exog = bool(x.shape[1])
+    gap = np.nan
     if c.use_exog:
         try:
             r, log = nd.fit(y, a, c)
+            gap = optimizer_gap(r)
         except ValueError as error:
             if s.name == REF or "수렴·계수" not in str(error):
                 raise
@@ -186,8 +202,9 @@ def fit(s, y, cal):
         log = ""
         if not r.mle_retvals["converged"] or not np.isfinite(r.params).all():
             raise ValueError("미수렴 또는 계수 오류")
+        gap = optimizer_gap(r)
     info = nd.diagnostics(r, y, a, c)
-    info.update(경고=log, 외생=",".join(x.columns))
+    info.update(경고=log, 외생=",".join(x.columns), 최적화차이=gap)
     if not all(
         np.isfinite(v) and v > 1.000001 for v in np.abs(np.r_[r.arroots, r.maroots])
     ):
