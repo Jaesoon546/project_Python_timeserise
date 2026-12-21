@@ -460,9 +460,9 @@ def assess(d, tab, diag, metrics, w):
         첫해=q.at[w, "1년차"],
         둘째해=q.at[w, "2년차"],
         상태=(
-            "공통 진단 충족 · 기존 평가에서 전년동월 개선"
+            "모형 채택 · 전년동월 대비 오차 감소"
             if change > 0
-            else "공통 진단 충족 · 전년동월 교체 보류"
+            else "모형 채택 · 전년동월 대비 오차 감소 없음"
         ),
         **diag.loc[
             w, ["입력 ADF p", "입력 KPSS p", "LB12 p", "LB24 p", "JB p"]
