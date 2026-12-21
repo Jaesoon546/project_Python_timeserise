@@ -116,6 +116,25 @@ class Checks(unittest.TestCase):
         self.assertIn("원점 실패", row["탈락사유"])
         self.assertNotIn(rv.BASE + ":", row["탈락사유"])
 
+    def test_rolling_test_origins(self):
+        y = pd.Series(
+            1000 + 100 * np.sin(np.arange(128) * np.pi / 6) + np.arange(128),
+            index=pd.date_range("2014-01", periods=128, freq="MS"),
+        )
+        cal = pd.DataFrame(
+            dict(n_days=30, n_clinic_days=25, covid_days=0), index=y.index
+        )[rv.CAL]
+        table = rv.rolling_test("감기", y, cal, None)
+        base = table[table.모형 == rv.BASE].set_index("학습")
+        self.assertEqual(list(base.index), list(rv.TEST_ORIGINS))
+        self.assertEqual(list(base.예측개월), [24, 18, 12, 6])
+        first = rv.score(y[:104], y[104:], rv.seasonal_naive_forecast(y[:104], y.index[104:]))
+        self.assertAlmostEqual(base.at[104, "MASE"], first["MASE"])
+        with self.assertRaises(ValueError):
+            rv.rolling_test("감기", y[:120], cal, None)
+        with self.assertRaises(ValueError):
+            rv.fit(rv.Model(rv.BASE, kind="naive"), y[:80], cal[:92], horizon=12)
+
     def test_optimizer_gap(self):
         from types import SimpleNamespace as NS
 

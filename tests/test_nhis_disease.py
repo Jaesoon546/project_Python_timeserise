@@ -1,27 +1,12 @@
 """Checks for the four fixed-specification workflows. No server needed."""
-from pathlib import Path
 from types import SimpleNamespace
 
-import nbformat
 import numpy as np
 import pandas as pd
 import pytest
 
 import nhis_ts as nt
 import nhis_disease as nd
-
-
-def test_complete_notebooks():
-    for info in nt.DISEASES.values():
-        path = Path(__file__).resolve().parents[1] / "notebooks" / "sarimax" / (info["slug"] + ".ipynb")
-        book = nbformat.read(path, as_version=4)
-        nbformat.validate(book)
-        for step in range(1, 12):
-            assert any(c.source.startswith(f"## {step}. ") for c in book.cells)
-        for c in book.cells:
-            if c.cell_type == "code":
-                assert not c.outputs and c.execution_count is None
-                compile(c.source, str(path), "exec")
 
 
 @pytest.mark.parametrize("D", [0, 1])

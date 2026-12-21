@@ -1,8 +1,8 @@
-# 재현용 컨테이너: 합성 데이터 또는 마운트한 실제 CSV 로 테스트·템플릿 실행
+# 재현용 컨테이너: 합성 데이터 또는 마운트한 실제 CSV 로 테스트·질병담당 실행
 #   docker build -t nhis-ts .
 #   docker run --rm nhis-ts                                   # 전체 테스트
-#   docker run --rm -v "$PWD/data:/data" -v "$PWD/results:/app/results" nhis-ts \
-#       python scripts/run_notebook.py --disease 감기 --csv /data/NHIS_national_ready.csv
+#   docker run --rm -v "$PWD/data:/data" -v "$PWD/results:/app/results" -e NHIS_CSV=/data/NHIS_national_ready.csv \
+#       nhis-ts python notebooks/disease_review/run.py
 FROM python:3.13-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 MPLBACKEND=Agg
