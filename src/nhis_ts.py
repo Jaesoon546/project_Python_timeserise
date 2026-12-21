@@ -406,7 +406,7 @@ def stationarity_table(z: pd.Series, m: int = SEASON) -> pd.DataFrame:
         "원본": z,
         "1차 차분 d=1": z.diff(),
         f"계절 차분 D=1(s={m})": z.diff(m),
-        f"복합 d=1,D=1": z.diff(m).diff(),
+        "복합 d=1,D=1": z.diff(m).diff(),
     }
     rows = []
     for name, s in variants.items():
@@ -856,5 +856,5 @@ def set_korean_font() -> str | None:
             plt.rcParams["axes.unicode_minus"] = False
             return name
     warnings.warn("한글 폰트를 찾지 못했습니다. 그래프 한글이 깨질 수 있습니다 "
-                  "(서버: sudo apt install fonts-nanum 후 커널 재시작).")
+                  "(서버: sudo apt install fonts-nanum 후 커널 재시작).", stacklevel=2)
     return None

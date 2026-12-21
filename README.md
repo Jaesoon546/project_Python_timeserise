@@ -5,6 +5,27 @@
 네 명의 질환 담당자가 **같은 템플릿, 같은 분할, 같은 지표**로 작업하고 팀장이 결과를 합친다.
 
 
+## 제출 기준 실행본 (먼저 볼 파일)
+
+같은 질환을 다룬 노트북이 단계별로 여러 개 있다. **채점·보고서에는 아래 표의 최종본만 사용**하고, 나머지는 이전 단계 기록으로 보존한다.
+
+| 담당 | 최종 실행본 | 결과 위치 | 이전 단계 기록 (보존만) |
+|---|---|---|---|
+| 감기 | [감기담당](notebooks/disease_review/감기담당.ipynb) | `results/disease_review/감기/<UTC>/` | sarimax/cold, NHIS_SARIMAX_check |
+| 천식 | [천식담당](notebooks/disease_review/천식담당.ipynb) | `results/disease_review/천식/<UTC>/` | sarimax/asthma, NHIS_SARIMAX_check |
+| 눈병 | [눈병담당](notebooks/disease_review/눈병담당.ipynb) | `results/disease_review/눈병/<UTC>/` | sarimax/eye, NHIS_SARIMAX_check |
+| 피부염 | [피부염담당](notebooks/disease_review/피부염담당.ipynb) | `results/disease_review/피부염/<UTC>/` | sarimax/dermatitis, NHIS_SARIMAX_check |
+| 다변량·지수평활 (팀장) | [10번](notebooks/10_var_varmax_es.ipynb), [12번](notebooks/12_multivariate_comparison.ipynb) | `results/multivariate/`, `results/audit/` | 11_var_review (10번으로 통합) |
+| 질병 간 관계 | [13번](notebooks/13_cold_eye.ipynb), [14번](notebooks/14_cold_asthma.ipynb) | `results/audit/` | |
+
+질환별 최종본 4개는 모두 `src/disease_stages.py`의 같은 10단계(`Analysis`)를 호출하며, 담당별 차이는 `src/disease_review.py`의 `specs()` 후보 목록에만 있다. 실행 방법·산출 파일·검산 명령은 [질병담당 안내](notebooks/disease_review/README.md)에 있다.
+
+```bash
+make review-check    # 서버 사전 점검: 패키지, 자료 로딩, 결과 폴더 쓰기 권한 (모형 적합 없음)
+make review          # 4개 질환을 같은 UTC 시각 폴더로 일괄 실행 → results/disease_review/summary_<UTC>.csv
+python notebooks/disease_review/run.py --verify results/disease_review/감기/<UTC>   # 저장 결과 재검산
+```
+
 ## 팀 공통 검증과 다변량 분석
 
 [10단계 제출 기준과 실행 방법](docs/team_audit.md)에서 질환별 결과 연결, 검증 지표, 실패 처리와 100점 평가 증빙을 확인한다.
@@ -46,8 +67,9 @@ project_Python_timeserise/
 │   ├── 12_multivariate_comparison.ipynb  # 4변량 ARX·VARX 비교, 사양 탐색, 계수 축소
 │   ├── 13_cold_eye.ipynb            # 감기·눈병 희소 VARX
 │   ├── 14_cold_asthma.ipynb         # 감기·천식 베이지안 VARX
-│   ├── NHIS_SARIMAX_check.ipynb     # 질환별 SARIMAX 점검
-│   └── sarimax/{cold,eye,asthma,dermatitis}.ipynb  # 질환별 SARIMAX 1~11장
+│   ├── NHIS_SARIMAX_check.ipynb     # 질환별 SARIMAX 점검 (이전 단계 기록)
+│   ├── sarimax/{cold,eye,asthma,dermatitis}.ipynb  # 질환별 SARIMAX 1~11장 (이전 단계 기록)
+│   └── disease_review/              # ★ 질환별 최종 실행본: 감기·천식·눈병·피부염담당.ipynb, run.py(일괄 실행·점검·검산), README.md
 ├── src/
 │   ├── nhis_ts.py                   # 공통 상수·함수 (검증, 월별 집계, 분할, 외생변수, 지표, 롤링 원점, 검정, 저장)
 │   ├── nhis_mv.py                   # 다변량·지수평활 (VAR/VARX, VARMA/VARMAX, SES/HWES, 진단)
@@ -58,6 +80,9 @@ project_Python_timeserise/
 │   ├── mv_pairs.py, mv_pair_mc.py, pair_audit.py  # 13·14번: 2변량 적합, 모의 검정, 검산
 │   ├── rolling_audit.py, audit_evidence.py        # 중첩 시계열 검증, 팀원 결과 검산
 │   ├── nhis_disease.py, nhis_selection.py, nhis_eye.py  # 질환별 SARIMAX 공통 실행·후보
+│   ├── disease_stages.py            # 질환별 최종본 공통 10단계 (Analysis: 로딩→EDA→…→요약 저장)
+│   ├── disease_review.py            # 담당별 후보(specs)·원점 검증·진단 판정·채점·12번 대조
+│   ├── eye_backtest.py              # 눈병 중첩 검증 (외부 원점 56·68·80, 내부 창 1·3·5개)
 │   └── synthetic.py                 # 테스트용 합성 데이터 (실제 테이블과 같은 24열)
 ├── scripts/
 │   ├── run_notebook.py              # 템플릿을 질환별로 처음부터 끝까지 실행
@@ -194,7 +219,9 @@ summary = pd.concat(pd.read_csv(p, encoding="utf-8-sig") for p in glob.glob("res
 summary.sort_values("테스트 MASE")
 ```
 
-결과 파일 이름은 모두 같다: `01_trend.png` … `14_residual_diag.png`, `09_valid_compare.csv`, `09a_seasonal_terms.csv`, `09b_rolling_origin_cv.csv`, `10_test_metrics.csv`, `10a_test_by_horizon.csv`, `summary.csv`.
+질환별 최종본(disease_review)은 `make review` 한 번으로 4개 질환을 실행하면 `results/disease_review/summary_<UTC>.csv` 통합표가 바로 생긴다. 질환별 폴더의 파일은 `01_environment` … `10_summary` 순서다.
+
+00 템플릿 결과 파일 이름은 모두 같다: `01_trend.png` … `14_residual_diag.png`, `09_valid_compare.csv`, `09a_seasonal_terms.csv`, `09b_rolling_origin_cv.csv`, `10_test_metrics.csv`, `10a_test_by_horizon.csv`, `summary.csv`.
 
 ## 재현과 테스트
 
@@ -202,6 +229,7 @@ summary.sort_values("테스트 MASE")
 pip install -r requirements.txt          # 또는 정확한 버전: requirements-lock.txt
 make test                                 # 빠른 단위 테스트 (python -m pytest -q -m "not slow")
 make test-all                             # 합성 데이터로 템플릿 전체 실행까지 (약 1분)
+make lint                                 # 문법·미사용 이름 검사 (ruff, pyflakes 규칙)
 make run DISEASE=감기 CSV=NHIS_national_ready.csv   # 실제 데이터로 템플릿 일괄 실행
 docker build -t nhis-ts . && docker run --rm nhis-ts   # 컨테이너에서 전체 테스트
 ```
@@ -209,7 +237,7 @@ docker build -t nhis-ts . && docker run --rm nhis-ts   # 컨테이너에서 전�
 - 테스트는 실제 데이터 없이 `src/synthetic.py` 의 합성 데이터(같은 24열 구조)로 돈다.
 - 검증 범위: 날짜 자료형(문자열·date·datetime64[s/ms/ns]·타임존), 결측·음수·중복·누락 거부, 분할 겹침, 누수 변수 차단,
   지표 계산값, 롤링 예측 날짜·예측구간, 잔차 검정, 후보 비교 예외, 스크립트 입력 오류, 템플릿 전체 실행.
-- GitHub Actions 가 push 마다 Python 3.10 + pandas 2.2(서버와 같은 계열)와 Python 3.13 + 고정 버전 두 환경에서 실행한다.
+- GitHub Actions 가 push 마다 린트(ruff)와, Python 3.10 + pandas 2.2(서버와 같은 계열)·Python 3.13 + 고정 버전 두 환경의 pytest 를 실행한다.
 - 모형 적합은 결정적(난수 없음)이라 같은 데이터·같은 버전이면 같은 결과가 나온다.
 
 ## 주의
