@@ -92,6 +92,30 @@ class Checks(unittest.TestCase):
             for c in code:
                 compile("".join(c["source"]), f.name, "exec")
 
+    def test_withheld_keeps_baseline_and_reasons(self):
+        tab = pd.DataFrame(
+            {
+                "평균": [1.2, np.nan, 2.0],
+                "80개월 진단": ["JB", "충족", "비교용"],
+                "104개월 진단": ["JB", "JB", np.nan],
+            },
+            index=["후보A", rv.REF, rv.BASE],
+        )
+        metrics = pd.DataFrame(
+            dict(
+                모형=[rv.BASE] * 3 + [rv.REF] * 3,
+                기간=["전체", "1년차", "2년차"] * 2,
+                MASE=[1.0, 0.8, 1.2, 0.9, 0.7, 1.1],
+            )
+        )
+        row = rv.assess("눈병", tab, None, metrics, None)
+        self.assertIn("보류", row["상태"])
+        self.assertNotIn("후보", row)
+        self.assertEqual(row["검증1순위_미적격"], "후보A")
+        self.assertEqual((row["전년동월"], row["기준첫해"], row["고정모형_MASE"]), (1.0, 0.8, 0.9))
+        self.assertIn("원점 실패", row["탈락사유"])
+        self.assertNotIn(rv.BASE + ":", row["탈락사유"])
+
     def test_role_labels(self):
         for disease, role in rv.OWNERS.items():
             self.assertEqual(role, disease + "담당")
