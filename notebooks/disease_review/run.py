@@ -54,11 +54,25 @@ def verify(folder, disease):
     )
     paths = read("08_forecast")
     metrics = read("08_metrics")
+    # 결과에 관계없이 예측 달력과 전년동월 기준을 먼저 검산한다.
+    if not pd.to_datetime(paths.index).equals(
+        pd.date_range("2022-09", periods=24, freq="MS")
+    ):
+        raise ValueError("예측 월 누락 또는 순서 오류")
+    if not {"실제", rv.BASE}.issubset(paths.columns):
+        raise ValueError("실제값 또는 전년동월 누락")
+    if not np.isfinite(paths.to_numpy(dtype=float)).all():
+        raise ValueError("예측 수치 오류")
+    baseline = paths[rv.BASE].to_numpy()
+    if not np.array_equal(baseline[:12], baseline[12:]):
+        raise ValueError("전년동월 2년 반복 오류")
     if eligible.empty:
         if "보류" not in summary.iloc[0]["상태"] or "후보" in summary:
             raise ValueError("후보 보류 판정 누락")
-        if "전년동월" in summary:
-            check_mase(paths, metrics, summary, [(rv.BASE, ["전년동월", "기준첫해", "기준둘째해"])])
+        fields = ["전년동월", "기준첫해", "기준둘째해"]
+        if not set(fields).issubset(summary.columns):
+            raise ValueError("보류 시 기준 성능 누락")
+        check_mase(paths, metrics, summary, [(rv.BASE, fields)])
         return summary
     chosen = summary.iloc[0]["후보"]
     if (
@@ -66,17 +80,10 @@ def verify(folder, disease):
         or read("09_diagnostics").at[chosen, "판정"] != "충족"
     ):
         raise ValueError("검증 순위 또는 최종 진단 불일치")
-    if not pd.to_datetime(paths.index).equals(
-        pd.date_range("2022-09", periods=24, freq="MS")
-    ):
-        raise ValueError("예측 월 누락")
-    if (
-        not np.isfinite(paths.to_numpy()).all()
-        or not paths[chosen].between(paths.하한, paths.상한).all()
+    if not {chosen, "하한", "상한"}.issubset(paths.columns) or not (
+        paths[chosen].between(paths.하한, paths.상한).all()
     ):
         raise ValueError("예측 수치·구간 오류")
-    if not np.allclose(paths[rv.BASE][:12], paths[rv.BASE][12:]):
-        raise ValueError("전년동월 2년 반복 오류")
     check_mase(
         paths,
         metrics,
@@ -91,7 +98,8 @@ def verify(folder, disease):
 
 def check_mase(paths, metrics, summary, models):
     """저장된 분모와 월별 예측·실제값으로 전체·연차별 MASE를 다시 계산한다."""
-    if metrics.분모.nunique() != 1 or not (metrics.분모 > 0).all():
+    if (metrics.분모.nunique() != 1 or not np.isfinite(metrics.분모).all()
+            or not (metrics.분모 > 0).all()):
         raise ValueError("연차별 분모 불일치")
     for model, fields in models:
         errors = (paths[model] - paths.실제).abs()
