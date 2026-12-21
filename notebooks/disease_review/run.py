@@ -52,9 +52,13 @@ def verify(folder, disease):
     eligible = tab[tab["최종적격"].astype(str) == "True"].sort_values(
         "평균", kind="stable"
     )
+    paths = read("08_forecast")
+    metrics = read("08_metrics")
     if eligible.empty:
         if "보류" not in summary.iloc[0]["상태"] or "후보" in summary:
             raise ValueError("후보 보류 판정 누락")
+        if "전년동월" in summary:
+            check_mase(paths, metrics, summary, [(rv.BASE, ["전년동월", "기준첫해", "기준둘째해"])])
         return summary
     chosen = summary.iloc[0]["후보"]
     if (
@@ -62,7 +66,6 @@ def verify(folder, disease):
         or read("09_diagnostics").at[chosen, "판정"] != "충족"
     ):
         raise ValueError("검증 순위 또는 최종 진단 불일치")
-    paths = read("08_forecast")
     if not pd.to_datetime(paths.index).equals(
         pd.date_range("2022-09", periods=24, freq="MS")
     ):
@@ -74,13 +77,23 @@ def verify(folder, disease):
         raise ValueError("예측 수치·구간 오류")
     if not np.allclose(paths[rv.BASE][:12], paths[rv.BASE][12:]):
         raise ValueError("전년동월 2년 반복 오류")
-    metrics = read("08_metrics")
+    check_mase(
+        paths,
+        metrics,
+        summary,
+        [
+            (chosen, ["테스트", "첫해", "둘째해"]),
+            (rv.BASE, ["전년동월", "기준첫해", "기준둘째해"]),
+        ],
+    )
+    return summary
+
+
+def check_mase(paths, metrics, summary, models):
+    """저장된 분모와 월별 예측·실제값으로 전체·연차별 MASE를 다시 계산한다."""
     if metrics.분모.nunique() != 1 or not (metrics.분모 > 0).all():
         raise ValueError("연차별 분모 불일치")
-    for model, fields in [
-        (chosen, ["테스트", "첫해", "둘째해"]),
-        (rv.BASE, ["전년동월", "기준첫해", "기준둘째해"]),
-    ]:
+    for model, fields in models:
         errors = (paths[model] - paths.실제).abs()
         for label, block, field in zip(
             ["전체", "1년차", "2년차"],
@@ -95,7 +108,6 @@ def verify(folder, disease):
                 [saved.iloc[0], summary.iloc[0][field]], expected, rtol=1e-8, atol=1e-10
             ):
                 raise ValueError(f"{model} {label} MASE 불일치")
-    return summary
 
 
 def main():

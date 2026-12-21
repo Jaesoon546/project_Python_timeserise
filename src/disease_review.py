@@ -402,9 +402,40 @@ def optional_bridge(d, cv, metrics, winner, path):
     )
 
 
+def withheld(d, tab, metrics):
+    """적격 후보가 없을 때도 기준 성능과 탈락 사유를 남긴다. 후보를 대신 채택하지 않는다."""
+    row = dict(질환=d, 담당=OWNERS[d], 상태="적격 없음 · 채택 보류")
+    if tab is None or metrics is None or metrics.empty:
+        return row
+    q = metrics.pivot(index="모형", columns="기간", values="MASE")
+    if BASE in q.index:
+        row.update(
+            전년동월=q.at[BASE, "전체"],
+            기준첫해=q.at[BASE, "1년차"],
+            기준둘째해=q.at[BASE, "2년차"],
+        )
+    if REF in q.index:
+        row["고정모형_MASE"] = q.at[REF, "전체"]
+    arima = tab[~tab["80개월 진단"].isin(["비교용"])]
+    ranked = arima[arima.평균.notna()]
+    if len(ranked):
+        top = ranked.index[0]
+        row.update(
+            검증1순위_미적격=top,
+            검증평균=ranked.at[top, "평균"],
+            기준검증=tab.at[BASE, "평균"] if BASE in tab.index else np.nan,
+        )
+    row["탈락사유"] = " | ".join(
+        f"{name}: 80개월 {r['80개월 진단']}, 104개월 {r['104개월 진단']}"
+        + ("" if pd.notna(r.평균) else ", 원점 실패")
+        for name, r in arima.iterrows()
+    )
+    return row
+
+
 def assess(d, tab, diag, metrics, w):
     if not w:
-        return dict(질환=d, 담당=OWNERS[d], 상태="적격 없음 · 채택 보류")
+        return withheld(d, tab, metrics)
     q = metrics.pivot(index="모형", columns="기간", values="MASE")
     candidate = next(spec for spec in specs(d) if spec.name == w)
     base = q.at[BASE, "전체"]
