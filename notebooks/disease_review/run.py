@@ -1,38 +1,141 @@
-"""Run trusted project notebooks in separate processes without a Jupyter server."""
+"""질병담당 분석을 실행하거나 서버 환경과 저장된 결과를 점검한다."""
 
+import argparse
 import os
-import subprocess
-import sys
 from pathlib import Path
-import json
+import sys
+import tempfile
+from datetime import datetime, timezone
 
-ROOT = Path(__file__).resolve().parent
-FILES = [
-    "감기담당.ipynb",
-    "피부염담당.ipynb",
-    "천식담당.ipynb",
-    "눈병담당.ipynb",
-]
+for key in (
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OMP_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+):
+    os.environ[key] = "1"
+os.environ["MPLBACKEND"] = "Agg"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+from disease_stages import Analysis, STEPS, output_root, fingerprint
+import disease_review as rv
+import pandas as pd
+import numpy as np
 
 
-def run(name):
-    os.chdir(ROOT)
-    os.environ["MPLBACKEND"] = "Agg"
-    namespace = {"__name__": "__main__"}
-    cells = json.loads(Path(name).read_text(encoding="utf8"))["cells"]
-    for i, cell in enumerate(cells, 1):
-        if cell["cell_type"] == "code":
-            print(name, "cell", i, flush=True)
-            exec(
-                compile("".join(cell["source"]), f"{name} cell {i}", "exec"), namespace
-            )
+def preflight():
+    """검증된 입력, 패키지 버전, 출력 권한을 모형 적합 전에 확인한다."""
+    print(rv.nt.check_environment())
+    monthly = rv.load()
+    monthly.index.name = "Month"
+    root = output_root()
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root) as folder:
+        (Path(folder) / "probe").write_text("OK", encoding="utf8")
+    print("입력 월 수", len(monthly), "출력 쓰기 확인", root)
+    print(pd.Series(fingerprint(monthly)).to_string())
+
+
+def verify(folder, disease):
+    """파일 간 일관성 및 고정 원점 예측 성능을 독립적으로 다시 계산한다."""
+
+    def read(key):
+        return pd.read_csv(folder / (key + ".csv"), index_col=0)
+
+    summary = read("10_summary")
+    if (
+        len(summary) != 1
+        or summary.iloc[0]["담당"] != rv.OWNERS[disease]
+        or summary.iloc[0]["질환"] != disease
+    ):
+        raise ValueError("질환·담당 불일치")
+    tab = read("07_selection")
+    eligible = tab[tab["최종적격"].astype(str) == "True"].sort_values(
+        "평균", kind="stable"
+    )
+    if eligible.empty:
+        if "보류" not in summary.iloc[0]["상태"] or "후보" in summary:
+            raise ValueError("후보 보류 판정 누락")
+        return summary
+    chosen = summary.iloc[0]["후보"]
+    if (
+        eligible.index[0] != chosen
+        or read("09_diagnostics").at[chosen, "판정"] != "충족"
+    ):
+        raise ValueError("검증 순위 또는 최종 진단 불일치")
+    paths = read("08_forecast")
+    if not pd.to_datetime(paths.index).equals(
+        pd.date_range("2022-09", periods=24, freq="MS")
+    ):
+        raise ValueError("예측 월 누락")
+    if (
+        not np.isfinite(paths.to_numpy()).all()
+        or not paths[chosen].between(paths.하한, paths.상한).all()
+    ):
+        raise ValueError("예측 수치·구간 오류")
+    if not np.allclose(paths[rv.BASE][:12], paths[rv.BASE][12:]):
+        raise ValueError("전년동월 2년 반복 오류")
+    metrics = read("08_metrics")
+    if metrics.분모.nunique() != 1 or not (metrics.분모 > 0).all():
+        raise ValueError("연차별 분모 불일치")
+    for model, fields in [
+        (chosen, ["테스트", "첫해", "둘째해"]),
+        (rv.BASE, ["전년동월", "기준첫해", "기준둘째해"]),
+    ]:
+        errors = (paths[model] - paths.실제).abs()
+        for label, block, field in zip(
+            ["전체", "1년차", "2년차"],
+            [errors, errors.iloc[:12], errors.iloc[12:]],
+            fields,
+        ):
+            expected = block.mean() / metrics.분모.iloc[0]
+            saved = metrics.loc[
+                (metrics.모형 == model) & (metrics.기간 == label), "MASE"
+            ]
+            if len(saved) != 1 or not np.allclose(
+                [saved.iloc[0], summary.iloc[0][field]], expected, rtol=1e-8, atol=1e-10
+            ):
+                raise ValueError(f"{model} {label} MASE 불일치")
+    return summary
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="서버 사전 점검")
+    mode.add_argument("--verify", type=Path, help="검증할 단일 질환의 실행 폴더")
+    parser.add_argument(
+        "notebook", nargs="?", choices=[v + ".ipynb" for v in rv.OWNERS.values()]
+    )
+    args = parser.parse_args()
+    if args.check:
+        preflight()
+        return
+    if args.verify:
+        summary = pd.read_csv(args.verify / "10_summary.csv")
+        print(verify(args.verify, summary.질환.iloc[0]).T)
+        return
+    targets = (
+        [args.notebook.removesuffix("담당.ipynb")] if args.notebook else list(rv.OWNERS)
+    )
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+    summaries = []
+    hashes = set()
+    for disease in targets:
+        run = Analysis(disease, show=False, folder=output_root() / disease / stamp)
+        hashes.add(fingerprint(run.monthly)["sha256"])
+        if len(hashes) > 1:
+            raise ValueError("질환 간 월별 입력이 다릅니다. 취합을 중단합니다.")
+        for step in STEPS:
+            print(disease, step, flush=True)
+            getattr(run, step)()
+        summaries.append(verify(run.out, disease))
+    if len(summaries) > 1:
+        target = output_root() / ("summary_" + stamp + ".csv")
+        pd.concat(summaries, ignore_index=True).to_csv(
+            target, index=False, encoding="utf-8-sig"
+        )
+        print("검증 완료 및 취합", target)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 2 and sys.argv[1] in FILES:
-        run(sys.argv[1])
-    elif len(sys.argv) == 1:
-        for name in FILES:
-            subprocess.run([sys.executable, str(ROOT / "run.py"), name], check=True)
-    else:
-        raise SystemExit("python run.py 또는 python run.py 질병담당.ipynb")
+    main()
