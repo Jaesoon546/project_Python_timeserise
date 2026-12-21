@@ -84,7 +84,7 @@ class Checks(unittest.TestCase):
 
     def test_notebooks(self):
         files = list((ROOT / "notebooks/disease_review").glob("*.ipynb"))
-        self.assertEqual({f.stem for f in files},set(rv.OWNERS.values()))
+        self.assertEqual({f.stem for f in files}, set(rv.OWNERS.values()))
         for f in files:
             cells = json.loads(f.read_text(encoding="utf8"))["cells"]
             code = [c for c in cells if c["cell_type"] == "code"]
@@ -97,6 +97,99 @@ class Checks(unittest.TestCase):
             self.assertEqual(role, disease + "담당")
             result = rv.assess(disease, None, None, None, None)
             self.assertEqual(result["담당"], role)
+
+    def test_unusable_actuals(self):
+        actual = self.y[104:].copy()
+        for bad in [np.nan, np.inf, -1]:
+            actual.iloc[5] = bad
+            with self.assertRaises(ValueError):
+                rv.score(self.y[:104], actual, self.y[104:])
+
+    def test_overlapping_months(self):
+        for segment in [self.y[79:103], self.y[81:93], self.y[80:103]]:
+            with self.assertRaises(ValueError):
+                rv.score(self.y[:80], segment, segment)
+
+    def test_reject_infinite_cv(self):
+        cv = pd.DataFrame(
+            dict(
+                모형=["x"] * 3, 학습=rv.ORIGINS, MASE=[1, np.inf, 1], 판정=["충족"] * 3
+            )
+        )
+        self.assertFalse(rv.rank(cv).적격.any())
+
+    def test_reject_extra_target(self):
+        with self.assertRaises(ValueError):
+            rv.freeze("감기", self.y[:104], self.cal.assign(actual=self.y), None)
+
+    def test_decision(self):
+        info = {
+            "입력 ADF p": 0.01,
+            "입력 KPSS p": 0.05,
+            "LB12 p": 0.05,
+            "LB24 p": 0.1,
+            "JB p": 0.5,
+            "종합 통과": True,
+        }
+        self.assertEqual(rv.reason(info), "충족")
+        info["종합 통과"] = False
+        self.assertNotEqual(rv.reason(info), "충족")
+        info["JB p"] = np.nan
+        with self.assertRaises(ValueError):
+            rv.reason(info)
+
+    def test_no_winner_and_zero_error(self):
+        pred = self.y.iloc[104:]
+        fitted = {rv.BASE: (pred, None)}
+        scores, paths = rv.evaluate("감기", self.y, fitted, None)
+        self.assertEqual(len(paths), 24)
+        self.assertEqual(scores.MASE.sum(), 0)
+        self.assertIn("보류", rv.assess("감기", None, None, scores, None)["상태"])
+
+    def test_optional_file(self):
+        result, status = rv.optional_bridge("감기", None, None, None, None)
+        self.assertIsNone(result)
+        self.assertEqual(status, "미지정")
+        result, status = rv.optional_bridge(
+            "감기", None, None, None, ROOT / "tests" / "not_present.csv"
+        )
+        self.assertIsNone(result)
+        self.assertIn("대조 실패", status)
+
+    def test_bridge(self):
+        origins = ["2018-08", "2019-08", "2020-08", "2022-08"]
+        ref = pd.DataFrame(
+            [
+                dict(질환="감기", 기간="전체", 원점=o, 모형=m, MASE=1.0)
+                for m in ["전년동월", "질환별 고정", "ARX", "VARX"]
+                for o in origins
+            ]
+        )
+        cv = ref[ref.원점 != "2022-08"].replace({"질환별 고정": rv.REF})
+        scores = ref[ref.원점 == "2022-08"].replace({"질환별 고정": rv.REF})
+
+        def check(frame):
+            return rv.bridge("감기", cv, scores, rv.REF, frame)
+
+        self.assertTrue(check(ref)["재현 확인"].eq("일치").all())
+        ref.loc[0, "MASE"] = 1.2
+        self.assertEqual(check(ref).iloc[0]["재현 확인"], "차이 확인 필요")
+        for bad in [ref.iloc[1:], pd.concat([ref, ref]), ref.drop(columns="모형")]:
+            with self.assertRaises(ValueError):
+                check(bad)
+
+    def test_real_fit_and_score(self):
+        # 작은 합성 월별 시계열로 statsmodels 경로도 실행한다.
+        y = pd.Series(
+            np.expm1(5 + np.random.default_rng(12).normal(0, 0.3, 128)), index=self.idx
+        )
+        p, info, (_, interval) = rv.fit(
+            rv.Model("synthetic", (1, 0, 0), design="none"), y[:104], self.cal
+        )
+        self.assertEqual(len(p), 24)
+        self.assertTrue((interval.lower <= p).all() and (p <= interval.upper).all())
+        self.assertTrue(np.isfinite(rv.score(y[:104], y[104:], p)["MASE"]))
+        self.assertIn("종합 통과", info)
 
 
 if __name__ == "__main__":

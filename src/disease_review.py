@@ -1,7 +1,6 @@
 """질환별 후보 재구성. 원점 이후 진료건수는 채점 단계에서만 사용한다."""
 
 import os
-
 import warnings
 from dataclasses import dataclass
 import numpy as np
@@ -19,7 +18,12 @@ BASE = "전년동월"
 REF = "12번 고정"
 ORIGINS = (56, 68, 80)
 CAL = ["n_days", "n_clinic_days", "covid_days"]
-OWNERS = {"감기": "감기담당", "피부염": "피부염담당", "천식": "천식담당", "눈병": "눈병담당"}
+OWNERS = {
+    "감기": "감기담당",
+    "피부염": "피부염담당",
+    "천식": "천식담당",
+    "눈병": "눈병담당",
+}
 ERRORS = (ValueError, RuntimeError, ArithmeticError, np.linalg.LinAlgError)
 
 
@@ -189,16 +193,32 @@ def fit(s, y, cal):
     ):
         raise ValueError("AR 또는 MA 근 경계")
     f = nd.forecast(r, b)
+    if not f.index.equals(idx) or not ((f.lower <= f.pred) & (f.pred <= f.upper)).all():
+        raise ValueError("예측구간 또는 예측 날짜 오류")
     return f.pred, info, (r, f)
 
 
 def score(y, actual, pred):
-    if (
-        not pred.index.equals(actual.index)
-        or not np.isfinite(pred).all()
-        or (pred < 0).any()
-        or actual.sum() <= 0
+    """실제값 일부만 채점되거나 연차별 분모가 달라지는 것을 차단한다."""
+    if len(actual) not in (12, 24) or len(y) not in (*ORIGINS, 104):
+        raise ValueError("학습·평가 길이 오류")
+    months = pd.date_range("2014-01", periods=len(y) + 24, freq="MS")
+    offset = len(y)
+    valid = (
+        [months[offset:]]
+        if len(actual) == 24
+        else [months[offset : offset + 12], months[offset + 12 :]]
+    )
+    if not y.index.equals(months[:offset]) or not any(
+        actual.index.equals(i) for i in valid
     ):
+        raise ValueError("학습·평가 월 불일치")
+    if any(
+        v.isna().any() or not np.isfinite(v).all() or (v < 0).any()
+        for v in (y, actual, pred)
+    ):
+        raise ValueError("결측·무한대·음수는 채점 불가")
+    if not pred.index.equals(actual.index) or actual.sum() <= 0:
         raise ValueError("예측 날짜·수치 오류")
     row = nt.metrics(actual, pred, y)
     row["분모"] = y.diff(12).abs().mean()
@@ -207,18 +227,18 @@ def score(y, actual, pred):
 
 
 def reason(info):
-    return (
-        ", ".join(
-            key
-            for key, ok in [
-                ("ADF", info["입력 ADF p"] < 0.05),
-                ("KPSS", info["입력 KPSS p"] >= 0.05),
-                *[(p, info[p + " p"] >= 0.05) for p in ["LB12", "LB24", "JB"]],
-            ]
-            if not ok
-        )
-        or "충족"
-    )
+    for field in ("입력 ADF p", "입력 KPSS p", "LB12 p", "LB24 p", "JB p"):
+        if not 0 <= info[field] <= 1:
+            raise ValueError(f"{field} 검정값 오류")
+    return ", ".join(
+        key
+        for key, ok in [
+            ("ADF", info["입력 ADF p"] < 0.05),
+            ("KPSS", info["입력 KPSS p"] >= 0.05),
+            *[(p, info[p + " p"] >= 0.05) for p in ["LB12", "LB24", "JB"]],
+        ]
+        if not ok
+    ) or ("충족" if info["종합 통과"] else "종합 진단 미충족")
 
 
 def compare(d, m):
@@ -246,6 +266,7 @@ def compare(d, m):
 
 def rank(cv):
     tab = cv.pivot(index="모형", columns="학습", values="MASE").reindex(columns=ORIGINS)
+    tab = tab.where(np.isfinite(tab) & (tab >= 0))
     tab["평균"] = tab.mean(axis=1, skipna=False)
     tab["80개월 진단"] = cv[cv.학습 == 80].set_index("모형")["판정"]
     tab["적격"] = tab["평균"].notna() & tab["80개월 진단"].eq("충족")
@@ -280,6 +301,8 @@ def sensitivity(r):
 
 def freeze(d, dev, calendar, cv):
     """104개월 진단은 잠금 전 개발자료 선별. 기존 테스트 실제값은 받지 않는다."""
+    if len(dev) != 104 or len(calendar) != 128 or list(calendar.columns) != CAL:
+        raise ValueError("최종 적합은 목표값 104개월과 달력 128개월만 허용")
     tab = rank(cv)
     rows = []
     fitted = {}
@@ -288,9 +311,9 @@ def freeze(d, dev, calendar, cv):
             continue
         try:
             p, info, obj = fit(s, dev, calendar)
-            fitted[s.name] = (p, obj)
             if s.kind == "SARIMAX":
                 rows.append(dict(모형=s.name, 판정=reason(info), **info))
+            fitted[s.name] = (p, obj)
         except ERRORS as e:
             rows.append(dict(모형=s.name, 판정="실패", 오류=str(e)))
     diag = pd.DataFrame(rows).set_index("모형")
@@ -330,9 +353,21 @@ def evaluate(d, y, fitted, winner):
 
 def bridge(d, cv, metrics, winner, reference):
     """12번 원본 결과와 검증·테스트 시점을 따로 대조한다."""
+    required = {"질환", "기간", "모형", "원점", "MASE"}
+    if not required.issubset(reference.columns):
+        raise ValueError("12번 scores.csv 필수 열 누락")
     ref = reference[(reference.질환 == d) & (reference.기간 == "전체")].pivot(
         index="원점", columns="모형", values="MASE"
     )
+    anchors = ["2018-08", "2019-08", "2020-08", "2022-08"]
+    required_models = ["전년동월", "질환별 고정", "ARX", "VARX"]
+    if not set(required_models).issubset(ref.columns) or not set(anchors).issubset(
+        ref.index
+    ):
+        raise ValueError("12번 기준 모형 또는 원점 누락")
+    ref = ref.loc[anchors, required_models].apply(pd.to_numeric, errors="raise")
+    if not np.isfinite(ref.to_numpy()).all() or (ref < 0).any().any():
+        raise ValueError("12번 MASE 오류")
     for name, key in [(BASE, "전년동월"), (REF, "질환별 고정"), (winner, "수정 후보")]:
         if name is None:
             continue
@@ -342,18 +377,50 @@ def bridge(d, cv, metrics, winner, reference):
         ref[key + " 재계산"] = row
         if key != "수정 후보":
             ref[key + " 차이"] = row - ref[key]
+    delta = ref[["전년동월 차이", "질환별 고정 차이"]]
+    ref["재현 확인"] = np.where(
+        delta.isna().any(axis=1),
+        "비교 불가",
+        np.where(delta.abs().max(axis=1) <= 1e-6, "일치", "차이 확인 필요"),
+    )
     return ref
+
+
+def optional_bridge(d, cv, metrics, winner, path):
+    """선택적 대조 실패는 본 분석 결과와 분리한다."""
+    if not path:
+        return None, "미지정"
+    try:
+        result = bridge(d, cv, metrics, winner, pd.read_csv(path))
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        return (
+            None,
+            f"대조 실패 ({type(exc).__name__}) · 파일과 필수 열, 모형 및 원점 확인",
+        )
+    return result, (
+        "일치" if result["재현 확인"].eq("일치").all() else "원점별 결과 확인"
+    )
 
 
 def assess(d, tab, diag, metrics, w):
     if not w:
         return dict(질환=d, 담당=OWNERS[d], 상태="적격 없음 · 채택 보류")
     q = metrics.pivot(index="모형", columns="기간", values="MASE")
-    change = 100 * (1 - q.at[w, "전체"] / q.at[BASE, "전체"])
+    candidate = next(spec for spec in specs(d) if spec.name == w)
+    base = q.at[BASE, "전체"]
+    change = 100 * (1 - q.at[w, "전체"] / base) if base > 0 else np.nan
+    fixed = q.at[REF, "전체"] if REF in q.index else np.nan
     return dict(
         질환=d,
         담당=OWNERS[d],
         후보=w,
+        차수=str(candidate.order),
+        계절차수=str(candidate.season),
+        외생열=diag.at[w, "외생"] or "없음",
+        고정모형_MASE=fixed,
+        고정대비차이=q.at[w, "전체"] - fixed,
+        기준첫해=q.at[BASE, "1년차"],
+        기준둘째해=q.at[BASE, "2년차"],
         검증평균=tab.at[w, "평균"],
         기준검증=tab.at[BASE, "평균"],
         테스트=q.at[w, "전체"],
