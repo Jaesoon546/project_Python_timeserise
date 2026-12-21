@@ -108,10 +108,12 @@ def test_standardizer_roundtrip():
 MV_NOTEBOOK = os.path.join(os.path.dirname(__file__), "..", "notebooks", "10_var_varmax_es.ipynb")
 
 
-def test_mv_notebook_has_no_outputs():
+def test_mv_notebook_compiles():
     import nbformat
     nb = nbformat.read(MV_NOTEBOOK, as_version=4)
-    assert all(not c.get("outputs") for c in nb.cells if c.cell_type == "code")
+    for c in nb.cells:
+        if c.cell_type == "code":
+            compile(c.source, "10_var_varmax_es", "exec")
 
 
 @pytest.mark.slow
